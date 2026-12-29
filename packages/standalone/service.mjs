@@ -858,6 +858,21 @@ export async function startStandalone({
     // sweep replaces it with fresh evidence within 30s.
     const accountPrefixes = new Set(['loomy', 'minimax', 'minimaxintl', 'qodercn', 'qoder', 'trae', 'lobsterai', 'cline', 'raccoon', 'zcode', 'gemini'])
     const comboMemberId = id => accountPrefixes.has(String(id).split('/')[0]) ? `account:${id}` : id
+    const comboGroupKey = (id) => {
+      const raw = String(id ?? '')
+      const s = raw.startsWith('account:') ? raw.slice('account:'.length) : raw
+      const slash = s.indexOf('/')
+      return slash > 0 ? s.slice(0, slash) : s
+    }
+    // Group-level cooldown prevents re-probing a whole provider class that just
+    // rate-limited/failed, which was wasting the sweep budget on same-class models.
+    const comboGroupCooldownUntil = new Map()
+    const comboGroupCooldownMs = (status) => {
+      if (status === '429') return 90_000
+      if (status === '402') return 10 * 60_000
+      if (status === 'ERR' || status === 'TIMEOUT') return 60_000
+      return 30_000
+    }
     let comboKeeperLiveIds = new Set(((settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models?.slice(0, 6) ?? []).map(comboMemberId))
     const COMBO_KEEPER_TOTAL_WINDOW_MS = Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) > 0
       ? Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) : 145_000
@@ -943,55 +958,112 @@ export async function startStandalone({
       const catalogIds = runtime.state().catalog
         .map(row => row.id)
         .filter(id => !id.startsWith('combo:') && !id.startsWith('loomy/seedance'))
+      const timeoutMs = mode === 'urgent' ? 10_000 : 20_000
+      const gapMs = mode === 'urgent' ? 800 : 1200
+      const now = Date.now()
+      // Skip whole provider groups whose last verdict was a rate/quota/transport
+      // failure: re-probing every member of a class that just answered is what
+      // burned the sweep budget. Only previously-live models of those groups are
+      // kept as "class may be back" candidates.
+      const candidates = catalogIds.filter(id => {
+        const until = comboGroupCooldownUntil.get(comboGroupKey(id)) ?? 0
+        if (until <= now) return true
+        return previousSet.has(id)
+      })
       // Urgent recovery looks outside the failed roster first: models that just
       // failed in this chain rarely recover within the next few seconds.
       const models = mode === 'urgent'
         ? [
-            ...catalogIds.filter(id => !previousSet.has(id)),
-            ...catalogIds.filter(id => previousSet.has(id)),
+            ...candidates.filter(id => !previousSet.has(id)),
+            ...candidates.filter(id => previousSet.has(id)),
           ]
-        : catalogIds
-      const timeoutMs = mode === 'urgent' ? 10_000 : 20_000
-      const gapMs = mode === 'urgent' ? 800 : 1200
+        : candidates
 
       const task = (async () => {
         const ok = []
         const key = settings.get().forwardKey
         const base = `http://127.0.0.1:${listener.port}/v1/chat/completions`
         let promoted = false
+        // Probe per provider class, not per model: rows of one class share the
+        // same upstream quota and fail together, so a class is classified by
+        // two consecutive failures and one success ends the class probe. A dead
+        // class therefore costs two requests instead of one per model.
+        const classRows = new Map()
         for (const model of models) {
+          const group = comboGroupKey(model)
+          if (!classRows.has(group)) classRows.set(group, [])
+          classRows.get(group).push(model)
+        }
+        // A class that was answering recently is the one most likely to have
+        // recovered, so it is probed first.
+        const orderedClasses = [...classRows.entries()].sort((a, b) => {
+          const aLive = a[1].some(id => comboKeeperLiveIds.has(id)) ? 0 : 1
+          const bLive = b[1].some(id => comboKeeperLiveIds.has(id)) ? 0 : 1
+          return aLive - bLive || a[0].localeCompare(b[0])
+        })
+        const MAX_CLASS_FAILURES = 2
+        for (const [group, rows] of orderedClasses) {
           if (stopped || epoch !== comboKeeperEpoch) return false
-          const controller = new AbortController()
-          const timeout = setTimeout(() => controller.abort(), timeoutMs)
-          try {
-            const response = await fetch(base, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-              // Reasoning lanes spend tokens before emitting visible content; 16 truncates them to empty.
-              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 256 }),
-              signal: controller.signal,
-            })
-            if (response.ok) {
-              const payload = await response.json()
-              const content = payload?.choices?.[0]?.message?.content
-              if (typeof content === 'string' && content.trim().length > 0) ok.push(model)
+          const cooledUntil = comboGroupCooldownUntil.get(group) ?? 0
+          if (cooledUntil > Date.now() && !rows.some(id => comboKeeperLiveIds.has(id))) continue
+          let classFailures = 0
+          let classLive = 0
+          // Probe the class's previously-live row first: it is the one whose
+          // recovery the chain depends on.
+          const orderedRows = [...rows].sort((a, b) => {
+            const aLive = comboKeeperLiveIds.has(a) ? 0 : 1
+            const bLive = comboKeeperLiveIds.has(b) ? 0 : 1
+            return aLive - bLive
+          })
+          for (const model of orderedRows) {
+            if (stopped || epoch !== comboKeeperEpoch) return false
+            if (classFailures >= MAX_CLASS_FAILURES || classLive > 0) break
+            const controller = new AbortController()
+            const timeout = setTimeout(() => controller.abort(), timeoutMs)
+            let status = 'ERR'
+            try {
+              const response = await fetch(base, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+                // Reasoning lanes spend tokens before emitting visible content; 16 truncates them to empty.
+                body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 256 }),
+                signal: controller.signal,
+              })
+              status = response.ok ? 'OK' : String(response.status)
+              if (response.ok) {
+                const payload = await response.json()
+                const content = payload?.choices?.[0]?.message?.content
+                if (typeof content === 'string' && content.trim().length > 0) {
+                  ok.push(model)
+                  classLive = 1
+                } else {
+                  status = 'EMPTY'
+                  classFailures += 1
+                }
+              } else {
+                classFailures += 1
+              }
+            } catch {
+              status = 'TIMEOUT'
+              classFailures += 1
+              // A refused or timed-out candidate stays out of this round's verdict.
+            } finally {
+              clearTimeout(timeout)
             }
-          } catch {
-            // A refused or timed-out candidate stays out of this round's verdict.
-          } finally {
-            clearTimeout(timeout)
+            if (status === 'OK') comboGroupCooldownUntil.delete(group)
+            else if (classFailures >= MAX_CLASS_FAILURES) comboGroupCooldownUntil.set(group, Date.now() + comboGroupCooldownMs(status))
+            // Promote fresh live candidates as soon as we have 3 (or 1 after 20s),
+            // so a waiting user turn can retry immediately while the sweep continues.
+            const elapsed = Date.now() - startedAt
+            const readyToPromote = ok.length >= 3 || (ok.length >= 1 && elapsed >= 20_000)
+            if (!promoted && epoch === comboKeeperEpoch && mode === 'urgent' && readyToPromote) {
+              writeAutoComboModels([...ok])
+              promoted = true
+              notifyComboRecovery()
+              logger.log?.(`our-free-model: auto-combo emergency promoted ${ok.length} early live candidates after ${Math.round(elapsed / 1000)}s (${ok.join(', ')})`)
+            }
+            await new Promise(resolve => setTimeout(resolve, gapMs))
           }
-          // Promote fresh live candidates as soon as we have 3 (or 1 after 20s),
-          // so a waiting user turn can retry immediately while the sweep continues.
-          const elapsed = Date.now() - startedAt
-          const readyToPromote = ok.length >= 3 || (ok.length >= 1 && elapsed >= 20_000)
-          if (!promoted && epoch === comboKeeperEpoch && mode === 'urgent' && readyToPromote) {
-            writeAutoComboModels([...ok])
-            promoted = true
-            notifyComboRecovery()
-            logger.log?.(`our-free-model: auto-combo emergency promoted ${ok.length} early live candidates after ${Math.round(elapsed / 1000)}s (${ok.join(', ')})`)
-          }
-          await new Promise(resolve => setTimeout(resolve, gapMs))
         }
         if (stopped || epoch !== comboKeeperEpoch) return false
         if (ok.length === 0) {

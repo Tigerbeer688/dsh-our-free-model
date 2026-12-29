@@ -596,9 +596,24 @@ export class FreeModelAdapter {
     const ordered = candidates.length > attemptLimit
       ? Array.from({ length: attemptLimit }, (_, i) => candidates[Math.floor((offset + i * step) % candidates.length)])
       : candidates
+    // Models of one class share an upstream quota, so a class that has already
+    // failed this request gets at most MAX_CLASS_ATTEMPTS rows here; the
+    // request-level budget is not spent on siblings of a dead class.
+    const classOf = row => {
+      let raw = String(row?.id ?? '')
+      if (raw.startsWith('account:')) raw = raw.slice('account:'.length)
+      const slash = raw.indexOf('/')
+      return slash > 0 ? raw.slice(0, slash) : raw
+    }
+    const MAX_CLASS_ATTEMPTS = 2
+    const classAttempts = new Map()
+    const classFailed = new Set()
     for (let index = 0; index < ordered.length; index += 1) {
       if (index >= attemptLimit || (index > 0 && Date.now() - started > CHAIN_BUDGET_MS)) break
       const candidate = ordered[index]
+      const cls = classOf(candidate)
+      if (classFailed.has(cls) && (classAttempts.get(cls) ?? 0) >= MAX_CLASS_ATTEMPTS) continue
+      classAttempts.set(cls, (classAttempts.get(cls) ?? 0) + 1)
       const candidateController = new AbortController()
       const candidateOptions = { ...options, signal: options.signal
         ? AbortSignal.any([options.signal, candidateController.signal]) : candidateController.signal }
@@ -656,6 +671,7 @@ export class FreeModelAdapter {
       if (Number.isFinite(delay) && delay > 0) earliestRetryAt = Math.min(earliestRetryAt, Date.now() + delay)
       const reason = result.verdict == null ? (failure?.code === CODE.quota ? 'rate_limit' : 'failed') : describeVerdict(result.verdict)
       tried.push(`${candidate.id} (${reason})`)
+      classFailed.add(cls)
       this.deps.warn?.(`our-free-model: chain "${entry.name}" advanced past ${candidate.id} — ${reason}`)
     }
     rejectedTurn(candidates.length)
