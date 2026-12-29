@@ -864,10 +864,23 @@ export async function startStandalone({
     }
 
     function writeAutoComboModels(models) {
+      const live = [...new Set((Array.isArray(models) ? models : []).filter(id => typeof id === 'string' && id.trim() !== ''))]
+      const seen = new Set(live)
+      // Keep a standby tail from independent channels (iFlytek and EAC sealed lane)
+      // so a single lane's quota wall cannot leave the chain with one upstream.
+      // Smart ordering pushes failing standbys to the end at negligible cost.
+      const standbys = runtime.state().catalog
+        .map(row => row.id)
+        .filter(id => (id.startsWith('loomy/') && !id.startsWith('loomy/seedance'))
+          || id.startsWith('eac-managed/') || id.startsWith('ofm-')
+          || id.startsWith('qwen/') || id.startsWith('z-ai/')
+          || id.startsWith('thinkingmachines/') || id.startsWith('poolside/'))
+        .filter(id => !seen.has(id))
+      const roster = [...live, ...new Set(standbys)]
       const saved = settings.get().combos ?? []
       settings.update({
         combos: saved.map(row => row?.id === 'combo:auto-free'
-          ? { ...row, models, strategy: 'smart', stickyLimit: 3, enabled: true }
+          ? { ...row, models: roster, strategy: 'smart', stickyLimit: 3, enabled: true }
           : row),
       })
       settings.flush()
@@ -925,7 +938,8 @@ export async function startStandalone({
             const response = await fetch(base, {
               method: 'POST',
               headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 16 }),
+              // Reasoning lanes spend tokens before emitting visible content; 16 truncates them to empty.
+              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 256 }),
               signal: controller.signal,
             })
             if (response.ok) {
