@@ -1053,7 +1053,9 @@ async function serveCompletion(req, res, complete, endpoint, heartbeatMs, trace,
     await endpoint(req, staged.response, async (request, onChunk) => {
       trace.step('dispatch')
       let sawDelta = false
-      const tracedChunk = typeof onChunk !== 'function' ? undefined : chunk => {
+      let holdDeltas = false
+      let deferredChunks = []
+      const emitChunk = chunk => {
         const hasContent = (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta')
           ? typeof chunk.text === 'string' && chunk.text.length > 0
           : chunk.type === 'tool-call-delta' && typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta.length > 0
@@ -1062,17 +1064,51 @@ async function serveCompletion(req, res, complete, endpoint, heartbeatMs, trace,
           staged.commit()
           trace.step('first_delta')
         }
-        onChunk(chunk)
+        onChunk?.(chunk)
+      }
+      const tracedChunk = typeof onChunk !== 'function' ? undefined : chunk => {
+        if (holdDeltas) { deferredChunks.push(chunk); return }
+        emitChunk(chunk)
+      }
+      const runAttempt = hold => {
+        holdDeltas = hold
+        deferredChunks = []
+        if (hold) staged.extendHold?.(155_000)
+        return complete({ ...request, signal: controller.signal, comboRecoveryManaged: true }, tracedChunk)
+      }
+      const settleAttempt = result => {
+        const keep = holdDeltas && result?.error === undefined
+        holdDeltas = false
+        const pending = deferredChunks
+        deferredChunks = []
+        if (keep) for (const chunk of pending) emitChunk(chunk)
+        return result
       }
       let result
-      try { result = await complete({ ...request, signal: controller.signal }, tracedChunk) }
+      try {
+        result = settleAttempt(await runAttempt(false))
+        if (typeof complete.nextAttempt === 'function') {
+          for (let round = 0; round < 8; round++) {
+            const retry = await complete.nextAttempt(result, { model: request?.model, signal: controller.signal })
+            if (!retry) break
+            result = settleAttempt(await runAttempt(true))
+          }
+        }
+      }
       catch (error) {
+        holdDeltas = false
+        deferredChunks = []
         if (Object.hasOwn(c10Errors, error?.code)) {
           trace.setOutcome('failed')
           return { text: '', toolCalls: [], error: c10Errors[error.code][1], c10Error: error }
         }
         const failure = carryFailure({ ...error, message: String(error?.message ?? error) }, controller.signal.aborted ? 'aborted' : 'error')
         result = { text: '', toolCalls: [], error: failure.message, failure }
+      }
+      // A chain that exhausted with rate limits would otherwise carry a long
+      // providerRetryAfterMs (> DSH maxDelayMs 10s), which opts out of host retry.
+      if (request?.model === 'combo:auto-free' && result?.error !== undefined && (String(result.error).includes('exhausted every candidate') || String(result.error).includes('has no model available'))) {
+        result = { ...result, failure: { message: String(result.failure?.message ?? result.error), code: 'RATE_LIMIT' } }
       }
       const outcome = result.error !== undefined ? 'failed' : result.truncated === true ? 'truncated' : 'completed'
       trace.setOutcome(outcome)
@@ -2099,7 +2135,14 @@ export function deferStreamResponse(res, heartbeatMs) {
   let writes = []
   let bytes = 0
   let timer
+  let holdMs = heartbeatMs
   const clear = () => { clearTimeout(timer); timer = undefined }
+  const arm = () => {
+    clear()
+    if (!pending || !(holdMs > 0)) return
+    timer = setTimeout(commit, holdMs)
+    timer.unref?.()
+  }
   const commit = () => {
     if (!pending || res.destroyed) return
     pending = false
@@ -2108,13 +2151,18 @@ export function deferStreamResponse(res, heartbeatMs) {
     for (const row of writes) res.write(...row)
     writes = []
   }
+  const extendHold = ms => {
+    if (!pending || !(ms > holdMs)) return
+    holdMs = ms
+    arm()
+  }
   const response = new Proxy(res, {
     get(target, key) {
       if (key === 'writeHead') return (...args) => {
         if (!pending) return target.writeHead(...args)
         head = args
         if (args[0] >= 400) { writes = []; bytes = 0 }
-        if (!timer && heartbeatMs > 0) { timer = setTimeout(commit, heartbeatMs); timer.unref?.() }
+        if (!timer) arm()
         return response
       }
       if (key === 'flushHeaders') return () => { if (!pending) target.flushHeaders() }
@@ -2134,5 +2182,5 @@ export function deferStreamResponse(res, heartbeatMs) {
   })
   res.once('finish', clear)
   res.once('close', clear)
-  return { response, commit, dispose: clear }
+  return { response, commit, extendHold, dispose: clear }
 }

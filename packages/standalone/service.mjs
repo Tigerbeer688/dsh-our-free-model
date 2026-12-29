@@ -766,9 +766,11 @@ export async function startStandalone({
     })
     onStartupStage?.('PORT_BIND')
     const gatewayLimiter = createGatewayLimiter()
+    const forwardComplete = (request, onChunk) => runtime.complete(request, onChunk)
+    forwardComplete.nextAttempt = autoComboNextAttempt
     listener = await startForwardServer({
       config: () => ({ host, port: requestedPort, enabled: settings.get().enabled !== false, key: settings.get().forwardKey }),
-      complete: runtime.complete,
+      complete: forwardComplete,
       modelRows: runtime.publicModelRows, media,
       authenticate: key => {
         try { return authenticateGatewayKey(settings.get().gatewayKeys ?? [], key) } catch { return null }
@@ -840,6 +842,183 @@ export async function startStandalone({
     await reconcileRelay()
     void reconcileEgress()
 
+    // --- combo:auto-free emergency recovery keeper ---
+    let comboKeeperRun = null
+    let comboKeeperRunMode = null
+    let comboKeeperEpoch = 0
+    let comboKeeperTimer = null
+    let comboKeeperRecoveryAt = 0
+    let comboKeeperPromotionWaiters = []
+    const COMBO_KEEPER_TOTAL_WINDOW_MS = Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) > 0
+      ? Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) : 145_000
+    const COMBO_KEEPER_SINGLE_ROUND_CAP_MS = Math.min(45_000, Math.max(5_000, Math.floor(COMBO_KEEPER_TOTAL_WINDOW_MS / 2)))
+    const comboRecoveryTurnStart = new WeakMap()
+
+    function scheduleComboKeeper(first = false) {
+      if (comboKeeperTimer) { clearTimeout(comboKeeperTimer); comboKeeperTimer = null }
+      if (stopped || !refresh) return
+      const minutes = Number(settings.get().probeIntervalMinutes)
+      const interval = Math.max(15, Number.isFinite(minutes) && minutes > 0 ? minutes * 2 : 30)
+      comboKeeperTimer = setTimeout(() => { void runComboKeeper('periodic') }, first ? 30_000 : interval * 60_000)
+      comboKeeperTimer.unref?.()
+    }
+
+    function writeAutoComboModels(models) {
+      const saved = settings.get().combos ?? []
+      settings.update({
+        combos: saved.map(row => row?.id === 'combo:auto-free'
+          ? { ...row, models, strategy: 'smart', stickyLimit: 3, enabled: true }
+          : row),
+      })
+      settings.flush()
+      runtime.syncAggregateCatalog()
+    }
+
+    function notifyComboRecovery() {
+      comboKeeperRecoveryAt = Date.now()
+      const waiters = comboKeeperPromotionWaiters
+      comboKeeperPromotionWaiters = []
+      for (const resolve of waiters) resolve(true)
+    }
+
+    function runComboKeeper(mode = 'periodic') {
+      if (stopped) return Promise.resolve(false)
+      if (comboKeeperRun) {
+        if (mode === 'urgent' && comboKeeperRunMode === 'periodic') {
+          logger.log?.('our-free-model: auto-combo urgent sweep preempting the in-flight periodic sweep')
+          comboKeeperEpoch += 1
+          comboKeeperRun = null
+          comboKeeperRunMode = null
+        } else {
+          if (mode === 'urgent') logger.log?.('our-free-model: auto-combo urgent check sharing the in-flight urgent sweep')
+          return comboKeeperRun
+        }
+      }
+      const epoch = ++comboKeeperEpoch
+      const startedAt = Date.now()
+      const previousIds = (settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models ?? []
+      const previousSet = new Set(previousIds)
+      const catalogIds = runtime.state().catalog
+        .map(row => row.id)
+        .filter(id => !id.startsWith('combo:') && !id.startsWith('minimaxintl/') && !id.startsWith('loomy/seedance'))
+      // Urgent recovery looks outside the failed roster first: models that just
+      // failed in this chain rarely recover within the next few seconds.
+      const models = mode === 'urgent'
+        ? [
+            ...catalogIds.filter(id => !previousSet.has(id)),
+            ...catalogIds.filter(id => previousSet.has(id)),
+          ]
+        : catalogIds
+      const timeoutMs = mode === 'urgent' ? 10_000 : 20_000
+      const gapMs = mode === 'urgent' ? 800 : 1200
+
+      const task = (async () => {
+        const ok = []
+        const key = settings.get().forwardKey
+        const base = `http://127.0.0.1:${listener.port}/v1/chat/completions`
+        let promoted = false
+        for (const model of models) {
+          if (stopped || epoch !== comboKeeperEpoch) return false
+          const controller = new AbortController()
+          const timeout = setTimeout(() => controller.abort(), timeoutMs)
+          try {
+            const response = await fetch(base, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 16 }),
+              signal: controller.signal,
+            })
+            if (response.ok) {
+              const payload = await response.json()
+              const content = payload?.choices?.[0]?.message?.content
+              if (typeof content === 'string' && content.trim().length > 0) ok.push(model)
+            }
+          } catch {
+            // A refused or timed-out candidate stays out of this round's verdict.
+          } finally {
+            clearTimeout(timeout)
+          }
+          // Promote fresh live candidates as soon as we have 3 (or 1 after 20s),
+          // so a waiting user turn can retry immediately while the sweep continues.
+          const elapsed = Date.now() - startedAt
+          const readyToPromote = ok.length >= 3 || (ok.length >= 1 && elapsed >= 20_000)
+          if (!promoted && epoch === comboKeeperEpoch && mode === 'urgent' && readyToPromote) {
+            writeAutoComboModels([...ok])
+            promoted = true
+            notifyComboRecovery()
+            logger.log?.(`our-free-model: auto-combo emergency promoted ${ok.length} early live candidates after ${Math.round(elapsed / 1000)}s (${ok.join(', ')})`)
+          }
+          await new Promise(resolve => setTimeout(resolve, gapMs))
+        }
+        if (stopped || epoch !== comboKeeperEpoch) return false
+        if (ok.length === 0) {
+          logger.warn?.(`our-free-model: auto-combo ${mode} maintenance found no live model; keeping the previous roster`)
+          return false
+        }
+        writeAutoComboModels(ok)
+        if (!promoted && mode === 'urgent') notifyComboRecovery()
+        logger.log?.(`our-free-model: auto-combo refreshed (${ok.length}/${models.length} live [${mode}]${promoted ? ', emergency promoted' : ''}: ${ok.slice(0, 6).join(', ')})`)
+        return true
+      })()
+
+      comboKeeperRun = task
+      comboKeeperRunMode = mode
+      task.finally(() => {
+        if (comboKeeperRun === task) {
+          comboKeeperRun = null
+          comboKeeperRunMode = null
+          scheduleComboKeeper()
+        }
+      }).catch(() => {})
+      return task
+    }
+
+    function isAutoComboExhaustion(result) {
+      if (!result || result.error === undefined) return false
+      const message = String(result.error)
+      return message.includes('exhausted every candidate') || message.includes('has no model available')
+    }
+
+    // Called by forward.js between attempts: performs one bounded round of
+    // urgent maintenance and inline retries of the same turn, so DSH sees a single
+    // uninterrupted request instead of burning its 5 llm-retry attempts on a
+    // dead chain.
+    async function autoComboNextAttempt(lastResult, { model, signal } = {}) {
+      if (model !== 'combo:auto-free' || !isAutoComboExhaustion(lastResult) || signal?.aborted) return null
+      const now = Date.now()
+      const turnStartedAt = (signal && comboRecoveryTurnStart.get(signal)) || now
+      if (signal) comboRecoveryTurnStart.set(signal, turnStartedAt)
+      if (now - turnStartedAt >= COMBO_KEEPER_TOTAL_WINDOW_MS) {
+        logger.warn?.('our-free-model: combo:auto-free emergency recovery window elapsed without a live chain; returning retryable error for host llm-retry')
+        return null
+      }
+
+      logger.warn?.('our-free-model: combo:auto-free exhausted; running emergency availability sweep before retrying this turn')
+      const roundStartedAt = Date.now()
+      const sweepPromise = runComboKeeper('urgent')
+      const before = comboKeeperRecoveryAt
+
+      await new Promise(resolve => {
+        const timer = setTimeout(() => { cleanup(); resolve() }, COMBO_KEEPER_SINGLE_ROUND_CAP_MS)
+        const cleanup = () => {
+          clearTimeout(timer)
+          comboKeeperPromotionWaiters = comboKeeperPromotionWaiters.filter(fn => fn !== onPromote)
+        }
+        const onPromote = () => { cleanup(); resolve() }
+        comboKeeperPromotionWaiters.push(onPromote)
+        sweepPromise.finally(() => { cleanup(); resolve() }).catch(() => { cleanup(); resolve() })
+      })
+
+      if (stopped || signal?.aborted) return null
+      if (Date.now() - turnStartedAt >= COMBO_KEEPER_TOTAL_WINDOW_MS) {
+        logger.warn?.('our-free-model: combo:auto-free emergency recovery window elapsed without a live chain; returning retryable error for host llm-retry')
+        return null
+      }
+      logger.log?.(`our-free-model: combo:auto-free emergency check round finished (${Math.round((Date.now() - roundStartedAt) / 1000)}s, promoted=${comboKeeperRecoveryAt > before}); retrying the user turn in place`)
+      return { hold: true }
+    }
+    // --- end combo:auto-free emergency recovery keeper ---
+
     function scheduleRefresh() {
       clearTimeout(timer)
       if (stopped || !refresh) return
@@ -860,6 +1039,7 @@ export async function startStandalone({
       return refreshInFlight
     }
     // 启动与周期刷新只更新清单，不自动探测；手动“探测可用性”仍走运行时 API。
+    scheduleComboKeeper(true)
     if (refresh) runtime.startSealedRefresh()
     const ready = Promise.all([channels.ready, refresh ? refreshModels() : Promise.resolve(), localHubReady])
     void ready.catch(() => {})
@@ -882,6 +1062,7 @@ export async function startStandalone({
         stopped = true
         startup.abort()
         clearTimeout(timer)
+        clearTimeout(comboKeeperTimer)
         clearInterval(registryTimer)
         const closers = []
         const start = step => {
