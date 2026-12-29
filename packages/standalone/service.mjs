@@ -849,6 +849,7 @@ export async function startStandalone({
     let comboKeeperTimer = null
     let comboKeeperRecoveryAt = 0
     let comboKeeperPromotionWaiters = []
+    let comboKeeperUrgentTriggeredAt = 0
     const COMBO_KEEPER_TOTAL_WINDOW_MS = Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) > 0
       ? Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) : 145_000
     const COMBO_KEEPER_SINGLE_ROUND_CAP_MS = Math.min(45_000, Math.max(5_000, Math.floor(COMBO_KEEPER_TOTAL_WINDOW_MS / 2)))
@@ -866,17 +867,31 @@ export async function startStandalone({
     function writeAutoComboModels(models) {
       const live = [...new Set((Array.isArray(models) ? models : []).filter(id => typeof id === 'string' && id.trim() !== ''))]
       const seen = new Set(live)
-      // Keep a standby tail from independent channels (iFlytek and EAC sealed lane)
-      // so a single lane's quota wall cannot leave the chain with one upstream.
-      // Smart ordering pushes failing standbys to the end at negligible cost.
+      // Keep a standby tail covering every registered channel plus verified live
+      // free models, so one lane's quota wall cannot leave the chain with a
+      // single upstream. Smart ordering pushes failing standbys to the end.
+      // Keep a bounded standby tail across registered independent channels.
+      // Adding all 120 catalog rows would make chain exhaustion walk dozens of
+      // dead candidates and time out before reaching a recovered lane.
       const standbys = runtime.state().catalog
         .map(row => row.id)
-        .filter(id => (id.startsWith('loomy/') && !id.startsWith('loomy/seedance'))
-          || id.startsWith('eac-managed/') || id.startsWith('ofm-')
-          || id.startsWith('qwen/') || id.startsWith('z-ai/')
-          || id.startsWith('thinkingmachines/') || id.startsWith('poolside/'))
+        .filter(id => !id.startsWith('combo:') && !id.startsWith('loomy/seedance')
+          && ((id.startsWith('loomy/'))
+            || id.startsWith('eac-managed/') || id.startsWith('ofm-')
+            || id.startsWith('qwen/') || id.startsWith('z-ai/')
+            || id.startsWith('thinkingmachines/') || id.startsWith('poolside/')
+            || id.startsWith('minimax/') || id.startsWith('minimaxintl/')
+            || id.startsWith('kilo-auto/') || id.startsWith('upstage/')
+            || id.startsWith('recursive/') || id.startsWith('~recursive/')
+            || id.startsWith('liquid/') || id.startsWith('particle-ai/')
+            || id.startsWith('nvidia/') || id.startsWith('openrouter/')
+            || id.startsWith('reflection/') || id.startsWith('stealth/')))
         .filter(id => !seen.has(id))
-      const roster = [...live, ...new Set(standbys)]
+      // Only ever grow: keep the previous roster so a single 429/quota round
+      // cannot empty the chain, then append newly live models and standby tail.
+      const previousRoster = (settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models ?? []
+      const persistedSet = new Set(previousRoster)
+      const roster = [...previousRoster, ...live.filter(m => !persistedSet.has(m)), ...standbys]
       const saved = settings.get().combos ?? []
       settings.update({
         combos: saved.map(row => row?.id === 'combo:auto-free'
@@ -913,7 +928,7 @@ export async function startStandalone({
       const previousSet = new Set(previousIds)
       const catalogIds = runtime.state().catalog
         .map(row => row.id)
-        .filter(id => !id.startsWith('combo:') && !id.startsWith('minimaxintl/') && !id.startsWith('loomy/seedance'))
+        .filter(id => !id.startsWith('combo:') && !id.startsWith('loomy/seedance'))
       // Urgent recovery looks outside the failed roster first: models that just
       // failed in this chain rarely recover within the next few seconds.
       const models = mode === 'urgent'
@@ -994,42 +1009,18 @@ export async function startStandalone({
     }
 
     // Called by forward.js between attempts: performs one bounded round of
-    // urgent maintenance and inline retries of the same turn, so DSH sees a single
-    // uninterrupted request instead of burning its 5 llm-retry attempts on a
-    // dead chain.
+    // urgent maintenance in the background, then returns a fast retryable error.
+    // Blocking this turn on a full catalog sweep spent up to 45s on dead
+    // candidates during a quota wall, which read as a hung request.
     async function autoComboNextAttempt(lastResult, { model, signal } = {}) {
       if (model !== 'combo:auto-free' || !isAutoComboExhaustion(lastResult) || signal?.aborted) return null
       const now = Date.now()
-      const turnStartedAt = (signal && comboRecoveryTurnStart.get(signal)) || now
-      if (signal) comboRecoveryTurnStart.set(signal, turnStartedAt)
-      if (now - turnStartedAt >= COMBO_KEEPER_TOTAL_WINDOW_MS) {
-        logger.warn?.('our-free-model: combo:auto-free emergency recovery window elapsed without a live chain; returning retryable error for host llm-retry')
-        return null
+      if (now - comboKeeperUrgentTriggeredAt >= 20_000) {
+        comboKeeperUrgentTriggeredAt = now
+        logger.warn?.('our-free-model: combo:auto-free exhausted; triggering background emergency availability sweep')
+        void runComboKeeper('urgent')
       }
-
-      logger.warn?.('our-free-model: combo:auto-free exhausted; running emergency availability sweep before retrying this turn')
-      const roundStartedAt = Date.now()
-      const sweepPromise = runComboKeeper('urgent')
-      const before = comboKeeperRecoveryAt
-
-      await new Promise(resolve => {
-        const timer = setTimeout(() => { cleanup(); resolve() }, COMBO_KEEPER_SINGLE_ROUND_CAP_MS)
-        const cleanup = () => {
-          clearTimeout(timer)
-          comboKeeperPromotionWaiters = comboKeeperPromotionWaiters.filter(fn => fn !== onPromote)
-        }
-        const onPromote = () => { cleanup(); resolve() }
-        comboKeeperPromotionWaiters.push(onPromote)
-        sweepPromise.finally(() => { cleanup(); resolve() }).catch(() => { cleanup(); resolve() })
-      })
-
-      if (stopped || signal?.aborted) return null
-      if (Date.now() - turnStartedAt >= COMBO_KEEPER_TOTAL_WINDOW_MS) {
-        logger.warn?.('our-free-model: combo:auto-free emergency recovery window elapsed without a live chain; returning retryable error for host llm-retry')
-        return null
-      }
-      logger.log?.(`our-free-model: combo:auto-free emergency check round finished (${Math.round((Date.now() - roundStartedAt) / 1000)}s, promoted=${comboKeeperRecoveryAt > before}); retrying the user turn in place`)
-      return { hold: true }
+      return null
     }
     // --- end combo:auto-free emergency recovery keeper ---
 

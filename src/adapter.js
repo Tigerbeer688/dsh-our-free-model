@@ -579,8 +579,23 @@ export class FreeModelAdapter {
     const tried = []
     let allLimited = true
     let earliestRetryAt = Infinity
-    for (let index = 0; index < candidates.length; index += 1) {
-      const candidate = candidates[index]
+    // Bail out of a wide roster quickly when every lane is rate-limited: walking
+    // dozens of cooling candidates turns an upstream quota wall into a long hang
+    // before the host can retry. Return the same exhaustion failure so the host
+    // llm-retry sees a retryable RATE_LIMIT instead of a stalled request.
+    const MAX_CHAIN_ATTEMPTS = 8
+    const CHAIN_BUDGET_MS = 8_000
+    const attemptLimit = Math.min(candidates.length, MAX_CHAIN_ATTEMPTS)
+    // Rotate the starting window of a capped chain, so consecutive retries
+    // sample different channels instead of spending every attempt on the same
+    // head whose 2s cooldown expires before the next request.
+    const cursors = this.chainExhaustCursors ??= new Map()
+    const offset = candidates.length > attemptLimit ? (cursors.get(entry.id) ?? 0) % candidates.length : 0
+    if (candidates.length > attemptLimit) cursors.set(entry.id, (offset + attemptLimit) % candidates.length)
+    const ordered = offset ? [...candidates.slice(offset), ...candidates.slice(0, offset)] : candidates
+    for (let index = 0; index < ordered.length; index += 1) {
+      if (index >= attemptLimit || (index > 0 && Date.now() - started > CHAIN_BUDGET_MS)) break
+      const candidate = ordered[index]
       const candidateController = new AbortController()
       const candidateOptions = { ...options, signal: options.signal
         ? AbortSignal.any([options.signal, candidateController.signal]) : candidateController.signal }
