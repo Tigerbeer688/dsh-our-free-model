@@ -606,26 +606,30 @@ export async function startStandalone({
     }
     const combinedSubscriptionRuntime = combineSubscriptionRuntimes(nativeSubscriptionRuntime, magpieModels, subscriptionRuntime)
     localGateway = createLocalGateway({ settings, onChanged: () => { if (!stopped) runtime?.syncAggregateCatalog?.() } })
-    runtime = createModelRuntime({
-      ...stores, settings: localGateway.runtimeSettings, logger, attributionUserAgent: `${PRODUCT}/${VERSION}`,
-      sealedCredential: eac.credential,
-      subscriptionRuntime: combinedSubscriptionRuntime,
-      extensionRuntime: extensions,
-      eacAccess,
-      readCatalogAccess: readAccess,
-      accountChannelRuntime: {
-        catalog: () => channels?.publicModelRows() ?? [],
-        state: () => channels?.state(),
-        refresh: () => channels?.refresh(),
-        complete: (request, onChunk) => channels.complete(request, onChunk),
-      },
-    })
+    // Initialize account channels before the runtime materializes combo
+    // catalogs: combo members are resolved against the catalog at build time,
+    // so a later channel catalog would leave account models out of the chain.
     onStartupStage?.('CHANNEL_INIT')
     channels = await createChannelRuntime({
       dataDir, logger, stats: stores.stats,
       onCatalogChanged: () => {
         runtime?.syncAggregateCatalog()
         void refreshNativeModelsForTraePreference().catch(error => logger.warn?.(`our-free-model standalone: native TRAE model catalog refresh failed (${error?.code ?? 'CATALOG_FAILED'})`))
+      },
+    })
+    runtime = createModelRuntime({
+      ...stores, settings: localGateway.runtimeSettings, logger, attributionUserAgent: `${PRODUCT}/${VERSION}`,
+      sealedCredential: eac.credential,
+      subscriptionRuntime: combinedSubscriptionRuntime,
+      extensionRuntime: extensions,
+      eacAccess,
+      routingLive: () => comboKeeperLiveIds,
+      readCatalogAccess: readAccess,
+      accountChannelRuntime: {
+        catalog: () => channels?.publicModelRows() ?? [],
+        state: () => channels?.state(),
+        refresh: () => channels?.refresh(),
+        complete: (request, onChunk) => channels.complete(request, onChunk),
       },
     })
     onStartupStage?.('RUNTIME_INIT')
@@ -850,6 +854,11 @@ export async function startStandalone({
     let comboKeeperRecoveryAt = 0
     let comboKeeperPromotionWaiters = []
     let comboKeeperUrgentTriggeredAt = 0
+    // Seed with the last confirmed-live head of the roster; the first keeper
+    // sweep replaces it with fresh evidence within 30s.
+    const accountPrefixes = new Set(['loomy', 'minimax', 'minimaxintl', 'qodercn', 'qoder', 'trae', 'lobsterai', 'cline', 'raccoon', 'zcode', 'gemini'])
+    const comboMemberId = id => accountPrefixes.has(String(id).split('/')[0]) ? `account:${id}` : id
+    let comboKeeperLiveIds = new Set(((settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models?.slice(0, 6) ?? []).map(comboMemberId))
     const COMBO_KEEPER_TOTAL_WINDOW_MS = Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) > 0
       ? Number(process.env.OFM_COMBO_RECOVERY_WINDOW_MS) : 145_000
     const COMBO_KEEPER_SINGLE_ROUND_CAP_MS = Math.min(45_000, Math.max(5_000, Math.floor(COMBO_KEEPER_TOTAL_WINDOW_MS / 2)))
@@ -865,8 +874,11 @@ export async function startStandalone({
     }
 
     function writeAutoComboModels(models) {
-      const live = [...new Set((Array.isArray(models) ? models : []).filter(id => typeof id === 'string' && id.trim() !== ''))]
+      const live = [...new Set((Array.isArray(models) ? models : [])
+        .filter(id => typeof id === 'string' && id.trim() !== '')
+        .map(comboMemberId))]
       const seen = new Set(live)
+      comboKeeperLiveIds = seen
       // Keep a standby tail covering every registered channel plus verified live
       // free models, so one lane's quota wall cannot leave the chain with a
       // single upstream. Smart ordering pushes failing standbys to the end.
@@ -887,11 +899,13 @@ export async function startStandalone({
             || id.startsWith('nvidia/') || id.startsWith('openrouter/')
             || id.startsWith('reflection/') || id.startsWith('stealth/')))
         .filter(id => !seen.has(id))
+        .map(comboMemberId)
       // Only ever grow: keep the previous roster so a single 429/quota round
       // cannot empty the chain, then append newly live models and standby tail.
       const previousRoster = (settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models ?? []
-      const persistedSet = new Set(previousRoster)
-      const roster = [...previousRoster, ...live.filter(m => !persistedSet.has(m)), ...standbys]
+      // Confirmed-live models go first: appending them behind a long dead tail
+      // kept the chain from reaching them within any bounded attempt budget.
+      const roster = [...live, ...previousRoster.filter(m => !seen.has(m)), ...standbys]
       const saved = settings.get().combos ?? []
       settings.update({
         combos: saved.map(row => row?.id === 'combo:auto-free'
@@ -1048,6 +1062,10 @@ export async function startStandalone({
     if (refresh) runtime.startSealedRefresh()
     const ready = Promise.all([channels.ready, refresh ? refreshModels() : Promise.resolve(), localHubReady])
     void ready.catch(() => {})
+    // Combo entries are materialized from the catalog at build time; the
+    // account-channel catalog becomes ready after the runtime is constructed,
+    // so rebuild once all lane catalogs have settled.
+    ready.then(() => runtime?.syncAggregateCatalog()).catch(() => {})
     return {
       product: PRODUCT, version: VERSION, dataDir,
       url: `http://${host === '::1' ? '[::1]' : host}:${listener.port}`,

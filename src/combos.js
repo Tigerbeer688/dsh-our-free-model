@@ -338,7 +338,11 @@ export function comboChain(entry, catalog, options = {}) {
       const health = options.health?.[row.id]
       const cooling = health?.blockedUntil > now
       const penalty = health?.penalty ?? 0
-      const exhausted = windows.some(window => window.remainingPercent <= 0)
+      const live = options.live instanceof Set ? options.live.has(row.id)
+        : Array.isArray(options.live) && options.live.includes(row.id)
+      // A fresh live probe outranks stale quota windows: a channel can report
+      // an exhausted balance while still answering requests.
+      const exhausted = !live && windows.some(window => window.remainingPercent <= 0)
       const reset = Math.min(...windows.filter(window => window.remainingPercent > 0)
         .map(window => Date.parse(window.resetsAt ?? '')).filter(Number.isFinite))
       const weekly = windows.find(window => window.kind === 'weekly' || window.windowSeconds === 604800)
@@ -348,7 +352,7 @@ export function comboChain(entry, catalog, options = {}) {
       const usage = typeof use === 'number' && Number.isFinite(use) && use >= 0 ? use : null
       const weight = Number.isFinite(Number(entry.weights?.[row.id])) ? Math.max(0, Number(entry.weights[row.id]))
         : Number.isFinite(Number(row.weight)) ? Math.max(0, Number(row.weight)) : 1
-      return { row, index, exhausted, cooling, penalty, known: windows.length > 0, reset, pace, usage, weight }
+      return { row, index, exhausted, cooling, penalty, live, known: windows.length > 0, reset, pace, usage, weight }
     }
     const eligible = members.map(score).filter(value => !value.exhausted)
     if (!eligible.length) return []
@@ -372,6 +376,10 @@ export function comboChain(entry, catalog, options = {}) {
       return [ordered[best].row, ...ordered.filter((_, index) => index !== best).map(value => value.row)]
     }
     const sorted = eligible.sort((left, right) => {
+      // Verified live candidates from the availability sweep outrank failure
+      // penalties: a 15-minute failure ratio can mark a recovered channel bad
+      // while an untouched quota-walled lane still has penalty 0.
+      if (entry.strategy === 'smart' && left.live !== right.live) return left.live ? -1 : 1
       if (left.cooling !== right.cooling) return left.cooling ? 1 : -1
       if (entry.strategy === 'smart' && left.penalty !== right.penalty) return left.penalty - right.penalty
       if (entry.strategy === 'usage') {
@@ -388,7 +396,7 @@ export function comboChain(entry, catalog, options = {}) {
     })
     // A healthy first choice may keep the prompt cache warm even when a
     // new reading changes the preferred order. Exhaustion and cooldown win.
-    if (entry.strategy === 'smart' && entry.stickyLimit > 1 && sorted.length) {
+    if (entry.strategy === 'smart' && entry.stickyLimit > 1 && sorted.length && !sorted[0].live) {
       const cursor = smartStarts.get(entry.id)
       const composition = JSON.stringify(ids)
       const hold = cursor?.used < entry.stickyLimit && cursor.members === composition

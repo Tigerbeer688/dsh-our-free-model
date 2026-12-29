@@ -105,6 +105,7 @@ export function createModelRuntime({
   subscriptionRuntime,
   accountChannelRuntime,
   extensionRuntime = null,
+  routingLive = () => new Set(),
 }) {
   let catalog = materializeCatalog(catalogStore.get().entries ?? [])
   // Keep directory capability rows across restarts, while accepting the bare
@@ -200,6 +201,7 @@ export function createModelRuntime({
       lane: laneRow(),
       routing: {
         paused,
+        live: routingLive(),
         quota: subscriptionRuntime?.routingQuota?.() ?? {},
         // Resolve once, only if a strategy or an explicit preview needs it.
         get health() {
