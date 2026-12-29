@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
@@ -322,6 +323,77 @@ export async function startStandalone({
     relayRequestedPort = undefined
     await Promise.all([current?.close(), target?.close()])
   }
+  // NIC-bound loopback exits: one CONNECT proxy per configured source address,
+  // so the free lane's per-IP quota spreads across the machine's public egress
+  // IPs instead of only the default route. Each server lives with this service
+  // (reconciled from settings, closed on stop) and its loopback URL joins the
+  // lane's exit pool automatically.
+  const nicExitServers = []
+  let nicExitUrls = []
+  function stopNicExits() {
+    for (const server of nicExitServers.splice(0)) {
+      try { server.closeAllConnections?.() } catch { /* best-effort teardown */ }
+      try { server.close() } catch { /* already closed */ }
+    }
+    nicExitUrls = []
+  }
+  async function reconcileNicExits() {
+    stopNicExits()
+    const rows = stores.settings.get().freeLane?.nicExits
+    if (!Array.isArray(rows)) return
+    for (const row of rows) {
+      const localAddress = String(row?.localAddress ?? '').trim()
+      if (localAddress === '' || net.isIP(localAddress) === 0) continue
+      const server = http.createServer((req, res) => {
+        // Plain http forward for absolute-URI requests; the lane dials CONNECT.
+        let target
+        try { target = new URL(req.url) } catch { res.writeHead(400).end(); return }
+        if (target.protocol !== 'http:') { res.writeHead(400).end(); return }
+        const out = http.request({
+          host: target.hostname,
+          port: Number(target.port) || 80,
+          path: `${target.pathname}${target.search}`,
+          method: req.method,
+          headers: { ...req.headers, host: target.host },
+          localAddress,
+        }, up => { res.writeHead(up.statusCode ?? 502, up.headers); up.pipe(res) })
+        out.on('error', () => { try { res.writeHead(502).end() } catch { /* already gone */ } })
+        req.pipe(out)
+      })
+      server.on('connect', (req, client, head) => {
+        const idx = req.url.lastIndexOf(':')
+        const dialHost = req.url.slice(0, idx)
+        const dialPort = Number(req.url.slice(idx + 1)) || 443
+        // TLS targets only: this exit exists to carry the inference lane.
+        if (dialPort !== 443) { client.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return }
+        const socket = net.connect({ host: dialHost, port: dialPort, localAddress })
+        socket.on('connect', () => {
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+          if (head.length > 0) socket.write(head)
+          client.pipe(socket)
+          socket.pipe(client)
+        })
+        const kill = () => { client.destroy(); socket.destroy() }
+        socket.on('error', kill)
+        client.on('error', kill)
+        client.on('close', () => socket.destroy())
+        socket.on('close', () => client.destroy())
+      })
+      const listen = Number(row?.listen) || 0
+      try {
+        await new Promise((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(listen, '127.0.0.1', () => { server.removeListener('error', reject); resolve() })
+        })
+        nicExitServers.push(server)
+        const address = server.address()
+        if (address !== null) nicExitUrls.push(`http://127.0.0.1:${address.port}`)
+      } catch (error) {
+        logger.warn?.(`our-free-model standalone: NIC exit on ${localAddress} could not listen (${error?.message ?? error}); skipped`)
+        try { server.close() } catch { /* nothing to close */ }
+      }
+    }
+  }
   /**
    * Apply the stored exit pool to the egress layer.
    *
@@ -334,7 +406,10 @@ export async function startStandalone({
     const lane = stores.settings.get().freeLane ?? {}
     const proxies = Array.isArray(lane.proxies) ? lane.proxies : []
     const legacy = String(lane.proxyUrl ?? '').trim()
-    const effective = proxies.length > 0 ? proxies : (legacy === '' ? [] : [legacy])
+    // The NIC exits join whatever the user configured: setFreeLaneProxies
+    // deduplicates on the dial URL, so an overlap collapses to one exit.
+    const base = proxies.length > 0 ? proxies : (legacy === '' ? [] : [legacy])
+    const effective = [...base, ...nicExitUrls]
     try {
       setFreeLaneProxies(effective)
       setFreeLaneMaxTries(lane.maxTries)
@@ -763,6 +838,7 @@ export async function startStandalone({
         // The free lane's exit pool is module-level state in the egress layer, so
         // it has to be re-applied after every write — the settings route only
         // validates and stores.
+        await reconcileNicExits()
         applyFreeLaneExits()
         if (!refreshInFlight) scheduleRefresh()
         await Promise.all([reconcileRelay(), reconcileEgress()])
@@ -842,6 +918,7 @@ export async function startStandalone({
       if (settings.get().autoUpdateExtensions === true) void extensions.autoUpdate().catch(() => {})
     }, 6 * 60 * 60 * 1000)
     registryTimer.unref?.()
+    await reconcileNicExits()
     applyFreeLaneExits()
     await reconcileRelay()
     void reconcileEgress()
@@ -1169,6 +1246,7 @@ export async function startStandalone({
         start(() => management.dispose())
         start(() => leaderboard?.dispose())
         start(() => closeRelay())
+        start(() => stopNicExits())
         start(() => listener.close())
         start(() => channels.close())
         start(() => eac.dispose())
@@ -1238,6 +1316,7 @@ export async function startStandalone({
         await pending?.close().catch(() => {})
       },
       () => closeRelay(),
+      () => stopNicExits(),
       () => listener?.close(),
       () => channels?.close(),
       () => stores?.dispose(),
