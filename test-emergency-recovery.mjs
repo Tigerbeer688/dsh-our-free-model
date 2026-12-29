@@ -143,9 +143,57 @@ try {
 
   await saveChain(deadModels)
 
-  // Scenario 1: streaming request on fully dead chain -> in-place recovery
+  // The keeper keeps dead candidates in the chain tail as a fallback and only
+  // promotes verified-live models to the head, so a dead-only chain is the
+  // precondition for the exhaustion scenarios.
+  const setChainToDead = async (timeoutMs = 15000) => {
+    const t = Date.now()
+    let chain = await getAutoCombo()
+    while (Date.now() - t < timeoutMs) {
+      await saveChain(deadModels)
+      chain = await getAutoCombo()
+      const models = chain?.models ?? []
+      if (models.every(m => deadSet.has(m))) return chain
+      await new Promise(r => setTimeout(r, 250))
+    }
+    return chain
+  }
+
+  // The host retries a retryable 429; the recovery contract is that some
+  // request inside the window answers 200 with a live model.
+  const waitChatOk = async (stream, timeoutMs = 45000) => {
+    const t = Date.now()
+    let last = { status: 0, text: '' }
+    while (Date.now() - t < timeoutMs) {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'combo:auto-free', stream, messages: [{ role: 'user', content: 'Hello' }], max_tokens: 32 }),
+      })
+      const raw = await res.text()
+      let text = ''
+      if (stream) {
+        text = raw.split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]')
+          .map(l => { try { return JSON.parse(l.slice(6)) } catch { return null } }).filter(Boolean)
+          .map(e => e?.choices?.[0]?.delta?.content ?? '').join('')
+      } else {
+        let parsed = null
+        try { parsed = JSON.parse(raw) } catch {}
+        text = String(parsed?.choices?.[0]?.message?.content ?? '')
+      }
+      last = { status: res.status, text }
+      if (res.status === 200 && text.startsWith('ANSWER_FROM_') && !deadSet.has(text.replace('ANSWER_FROM_', ''))) {
+        return { ok: true, status: res.status, text, waited: Date.now() - t }
+      }
+      await new Promise(r => setTimeout(r, 1000))
+    }
+    return { ok: false, status: last.status, text: last.text, waited: Date.now() - t }
+  }
+
+  // Scenario 1: streaming request on fully dead chain -> fast retryable 429, background urgent sweep promotes live roster
   mode = 'chain-dead'
   upstreamHits.length = 0
+  await setChainToDead()
   const t0 = Date.now()
   const chatRes = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
@@ -154,16 +202,18 @@ try {
   })
   const rawText = await chatRes.text()
   const elapsed = Date.now() - t0
-  const bodyEvents = rawText.split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]').map(l => JSON.parse(l.slice(6)))
-  const textOut = bodyEvents.map(e => e?.choices?.[0]?.delta?.content ?? '').join('')
-  const errorEvents = bodyEvents.filter(e => e?.error)
-  const afterChain = await getAutoCombo()
-  record('S1 流式链耗尽原地恢复（200 + 无半截残留 + 链换成链外活口）',
-    chatRes.status === 200 && errorEvents.length === 0 && textOut.startsWith('ANSWER_FROM_') && !deadSet.has(textOut.replace('ANSWER_FROM_', '')) && !afterChain.models.some(m => deadSet.has(m)),
-    `status=${chatRes.status}, 耗时=${Math.round(elapsed / 1000)}s, 正文="${textOut}", 新链(${afterChain.models.length})=${afterChain.models.join(', ')}`)
+  record('S1 流式链耗尽快速返回可重试429（不挂起）',
+    (chatRes.status === 429 || rawText.includes('"code":"RATE_LIMIT"')) && !chatRes.headers.get('retry-after') && elapsed < 15000,
+    `status=${chatRes.status}, 耗时=${Math.round(elapsed / 1000)}s, retry-after=${chatRes.headers.get('retry-after')}`)
 
-  // Scenario 2: non-streaming again with dead chain
-  await saveChain(deadModels)
+  // After the emergency sweep the chain must serve a live model
+  const ok1b = await waitChatOk(true)
+  record('S1b 紧急恢复后请求成功（流式200+活模型正文）',
+    ok1b.ok,
+    `status=${ok1b.status}, 等待=${Math.round(ok1b.waited / 1000)}s, body="${ok1b.text.slice(0, 80)}"`)
+
+  // Scenario 2: non-streaming dead chain -> fast retryable 429, then succeeds after promotion
+  await setChainToDead()
   upstreamHits.length = 0
   const t1 = Date.now()
   const chatRes2 = await fetch(`${base}/v1/chat/completions`, {
@@ -171,16 +221,22 @@ try {
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'combo:auto-free', stream: false, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 32 }),
   })
-  const json2 = await chatRes2.json()
+  const raw2 = await chatRes2.text()
+  let json2 = null; try { json2 = JSON.parse(raw2) } catch {}
   const elapsed2 = Date.now() - t1
-  const after2 = await getAutoCombo()
-  record('S2 非流式链耗尽原地恢复',
-    chatRes2.status === 200 && String(json2?.choices?.[0]?.message?.content ?? '').startsWith('ANSWER_FROM_') && !deadSet.has(String(json2?.choices?.[0]?.message?.content ?? '').replace('ANSWER_FROM_', '')),
-    `status=${chatRes2.status}, 耗时=${Math.round(elapsed2 / 1000)}s, content="${json2?.choices?.[0]?.message?.content ?? JSON.stringify(json2)}", 当前链=${after2.models.length}个`)
+  record('S2 非流式链耗尽快速返回可重试429（不挂起）',
+    (chatRes2.status === 429 || raw2.includes('"code":"RATE_LIMIT"')) && !chatRes2.headers.get('retry-after') && elapsed2 < 15000,
+    `status=${chatRes2.status}, 耗时=${Math.round(elapsed2 / 1000)}s, retry-after=${chatRes2.headers.get('retry-after')}, body="${raw2.slice(0, 120)}"`)
+
+  const ok2b = await waitChatOk(false)
+  record('S2b 紧急恢复后请求成功（非流式200+活模型正文）',
+    ok2b.ok,
+    `status=${ok2b.status}, 等待=${Math.round(ok2b.waited / 1000)}s, content="${ok2b.text.slice(0, 80)}"`)
 
   // Scenario 3: all models fail -> clean retryable error without retry-after
   mode = 'all-fail'
   upstreamHits.length = 0
+  await setChainToDead()
   const t2 = Date.now()
   const chatRes3 = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
