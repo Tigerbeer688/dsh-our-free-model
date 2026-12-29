@@ -593,27 +593,42 @@ export class FreeModelAdapter {
     const offset = candidates.length > attemptLimit ? (cursors.get(entry.id) ?? 0) % candidates.length : 0
     if (candidates.length > attemptLimit) cursors.set(entry.id, (offset + 1) % candidates.length)
     const step = candidates.length / attemptLimit
-    const ordered = candidates.length > attemptLimit
+    const sampled = candidates.length > attemptLimit
       ? Array.from({ length: attemptLimit }, (_, i) => candidates[Math.floor((offset + i * step) % candidates.length)])
       : candidates
-    // Models of one class share an upstream quota, so a class that has already
-    // failed this request gets at most MAX_CLASS_ATTEMPTS rows here; the
-    // request-level budget is not spent on siblings of a dead class.
+    // Models of one class share an upstream quota, so the sample is regrouped by
+    // class and interleaved: the capped attempts reach independent classes
+    // instead of several rows of one quota-limited class.
     const classOf = row => {
       let raw = String(row?.id ?? '')
       if (raw.startsWith('account:')) raw = raw.slice('account:'.length)
       const slash = raw.indexOf('/')
       return slash > 0 ? raw.slice(0, slash) : raw
     }
-    const MAX_CLASS_ATTEMPTS = 2
-    const classAttempts = new Map()
-    const classFailed = new Set()
-    for (let index = 0; index < ordered.length; index += 1) {
-      if (index >= attemptLimit || (index > 0 && Date.now() - started > CHAIN_BUDGET_MS)) break
-      const candidate = ordered[index]
+    const classRows = new Map()
+    for (const candidate of sampled) {
       const cls = classOf(candidate)
-      if (classFailed.has(cls) && (classAttempts.get(cls) ?? 0) >= MAX_CLASS_ATTEMPTS) continue
-      classAttempts.set(cls, (classAttempts.get(cls) ?? 0) + 1)
+      if (!classRows.has(cls)) classRows.set(cls, [])
+      classRows.get(cls).push(candidate)
+    }
+    const ordered = []
+    let added = true
+    while (added) {
+      added = false
+      for (const rows of classRows.values()) {
+        const row = rows.shift()
+        if (row) { ordered.push(row); added = true }
+      }
+    }
+    // A class that failed this request is skipped as a whole: its remaining
+    // rows share the same upstream quota and would fail the same way.
+    const classFailed = new Set()
+    let attempts = 0
+    for (const candidate of ordered) {
+      if (attempts >= attemptLimit || (attempts > 0 && Date.now() - started > CHAIN_BUDGET_MS)) break
+      const cls = classOf(candidate)
+      if (classFailed.has(cls)) continue
+      attempts += 1
       const candidateController = new AbortController()
       const candidateOptions = { ...options, signal: options.signal
         ? AbortSignal.any([options.signal, candidateController.signal]) : candidateController.signal }
@@ -630,7 +645,10 @@ export class FreeModelAdapter {
       const held = []
       try {
         while (true) {
-          const row = committed ? await iterator.next() : await nextOrSilence(iterator, CHAIN_SILENCE_MS)
+          // Pre-commit wait is capped by the chain budget, not the 25s silence
+          // floor: the budget check runs between candidates, so an unresponsive
+          // head would otherwise hold the whole chain (and the caller) past it.
+          const row = committed ? await iterator.next() : await nextOrSilence(iterator, CHAIN_BUDGET_MS)
           if (row.done === true) { completed = true; result = row.value; break }
           if (row.value?.type === 'finish') ending = row.value
           if (committed) { yield row.value; continue }
@@ -647,19 +665,19 @@ export class FreeModelAdapter {
           try { await iterator.return?.() }
           finally {
             this.deps.recordTurn?.({ at: started, model: entry.id, ok: ending?.reason?.kind === 'stop',
-              recovered: false, attempts: index + 1, origin: 'harness' })
+              recovered: false, attempts, origin: 'harness' })
           }
         }
       }
       if (committed) {
-        this.deps.recordTurn?.({ at: started, model: entry.id, ok: result?.ok === true, recovered: result?.recovered === true, attempts: index + 1, origin: 'harness' })
+        this.deps.recordTurn?.({ at: started, model: entry.id, ok: result?.ok === true, recovered: result?.recovered === true, attempts, origin: 'harness' })
         return
       }
       if (result?.advance !== true) {
         // Not a candidate fault — an abort, or a failure that arrived after the
         // single-model recovery budget was spent. Hand the caller the real
         // ending instead of pretending another model could have saved it.
-        rejectedTurn(index + 1)
+        rejectedTurn(attempts)
         for (const chunk of held) yield chunk
         return
       }
