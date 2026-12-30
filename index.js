@@ -68,7 +68,7 @@ import { selfReload, watchPackage, isReloading, hostLoader, canSafelyHotReload }
 import { rejectionFor, isLoopbackHost, bindConnectionAdmission } from './src/trust.js'
 import { resolveAttributionUserAgent } from './adapter/kernel.js'
 import { buildAggregateCatalog, discoverModels, isAggregateEntry, setEacAccessReader, testProvider, freshEacAuthorization, visibleModelRows } from './src/aggregate.js'
-import { comboSettingsView, COMBO_STRATEGIES, hasComboCycle, isComboEntry, normalizeCombos, previewCombo } from './src/combos.js'
+import { comboSettingsView, COMBO_STRATEGIES, hasComboCycle, healComboRoster, isComboEntry, normalizeCombos, previewCombo } from './src/combos.js'
 import { getProvider, isUserProvider, listProviders, eacModelPreview } from './src/providers/index.js'
 import { addSavings, describeSavingsTotal, emptySavings, saverConfig, savingsPercent } from './src/token-saver.js'
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from './src/token-saver.js'
@@ -813,6 +813,63 @@ export function apply(ctx, config) {
   })
   const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, fetchListing, publicModelRows, syncAggregateCatalog, clearLaneBreaker, laneGate } = modelRuntime
   const runForwarded = modelRuntime.complete
+  // ── plugin patch: failure-triggered auto-free roster healer ────────────────
+  // When combo:auto-free exhausts, rebuild its membership once (120s debounce)
+  // from data the runtime already holds: real outcomes in stats, passive
+  // availability verdicts, and the live catalog. Zero probes, hard cap, and a
+  // null roster aborts the write — the stored chain is never emptied mid-storm.
+  let comboHealAt = 0
+  adapter.deps.onComboExhausted = comboId => {
+    if (disposed || comboId !== 'combo:auto-free') return
+    const now = Date.now()
+    if (now - comboHealAt < 120_000) return
+    comboHealAt = now
+    setTimeout(() => {
+      try {
+        const perf = {}
+        const days = Object.keys(stats.get()?.days || {}).sort().slice(-2)
+        for (const key of days) {
+          for (const [id, row] of Object.entries(stats.get().days[key]?.models || {})) {
+            const calls = row.calls || 0
+            perf[id] = perf[id] || { calls: 0, ok: 0 }
+            perf[id].calls += calls
+            perf[id].ok += calls - (row.failed || 0)
+          }
+        }
+        const snapshot = settings.get()
+        const existing = (snapshot.combos || []).find(row => row?.id === 'combo:auto-free')?.models || []
+        const roster = healComboRoster({
+          rows: state().catalog,
+          perf,
+          availability: availability.get()?.results || {},
+          existing,
+          limit: 16,
+        })
+        if (!roster) { logger.warn?.('our-free-model: combo-healer found no healthy candidate; keeping the stored chain'); return }
+        const changed = roster.length !== existing.length || roster.some((id, index) => existing[index] !== id)
+        if (!changed) return
+        const previous = settings.get()
+        try {
+          settings.update({
+            combos: (previous.combos || []).map(row => row?.id === 'combo:auto-free'
+              ? { ...row, models: roster, strategy: 'smart', stickyLimit: 3, enabled: true }
+              : row),
+          })
+          settings.flush()
+          if (settings.writeFailed) throw new Error('settings write failed')
+        } catch (error) {
+          settings.value = previous
+          logger.warn?.(`our-free-model: combo-healer could not persist the rebuilt roster: ${String(error?.message ?? error)}`)
+          return
+        }
+        syncAggregateCatalog()
+        logger.log?.(`our-free-model: combo-healer rebuilt auto-free to ${roster.length} members (${roster.slice(0, 8).join(', ')}${roster.length > 8 ? '…' : ''})`)
+      } catch (error) {
+        logger.warn?.(`our-free-model: combo-healer error: ${String(error?.message ?? error)}`)
+      }
+    }, 0)
+  }
+  // ── end plugin patch: failure-triggered auto-free roster healer ────────────
   const eacModels = createEacMultimodal()
   const media = {
     combos: () => settings.get().combos,
@@ -3777,4 +3834,3 @@ export function createPushHub({ logger = console, heartbeatMs = HEARTBEAT_MS } =
     },
   }
 }
-

@@ -430,3 +430,56 @@ export function resetRotation() {
   smartStarts.clear()
   weightStates.clear()
 }
+
+/**
+ * Failure-triggered roster healing for the free chain.
+ *
+ * Pure function: everything it reads was already collected by the runtime
+ * (real turn outcomes, passive availability). It never probes, never spends
+ * upstream quota, and never grows without bound — the roster is rebuilt from
+ * scratch each time under a hard cap, and an empty result returns null so the
+ * caller keeps the stored chain untouched instead of emptying it mid-storm.
+ *
+ * @param {object} input
+ * @param {Array<{id: string, accountProvider?: string}>} input.rows - live catalog rows
+ * @param {Record<string, {calls: number, ok: number}>} input.perf - real-traffic outcomes
+ * @param {Record<string, {state?: string}>} input.availability - passive availability verdicts
+ * @param {string[]} input.existing - currently stored membership (kept unless proven dead)
+ * @param {number} [input.limit]
+ * @returns {string[] | null} rebuilt roster, or null when nothing healthy exists
+ */
+export function healComboRoster({ rows = [], perf = {}, availability = {}, existing = [], limit = 16 } = {}) {
+  // Non-chat artifacts and retired lane names never answer a coding turn.
+  const EXCLUDE_RE = /translate|riva|calibration|seedance|speech|audio|embed|whisper|image/i
+  const DEAD_CALLS = 30
+  const accountRows = new Set(rows
+    .filter(row => row?.accountProvider || String(row?.id ?? '').startsWith('account:'))
+    .map(row => row.id))
+  const ids = [...new Set([...rows.map(row => row?.id).filter(Boolean), ...existing])]
+    .filter(id => !id.startsWith('combo:') && !EXCLUDE_RE.test(id))
+  const scored = ids
+    .map(id => {
+      const p = perf[id] || { calls: 0, ok: 0 }
+      let score = 0
+      if (p.ok >= 8) score += 100
+      else if (p.ok >= 1) score += 40
+      else if (accountRows.has(id)) score += 50 // logged-in lane: deserves a real turn before judgement
+      if (p.calls > 0 && p.ok / p.calls < 0.05) score -= 50
+      if (p.calls >= DEAD_CALLS && p.ok === 0) score -= 1000
+      const state = availability[id]?.state
+      if (state === 'available') score += 30
+      else if (state === 'throttled') score -= 20
+      else if (state === 'region-blocked' || state === 'unavailable') score -= 500
+      return { id, score, ok: p.ok }
+    })
+    .filter(row => row.score > 0)
+    .sort((left, right) => right.score - left.score || right.ok - left.ok || left.id.localeCompare(right.id))
+  const dead = new Set(ids.filter(id => {
+    const p = perf[id]
+    return p && p.calls >= DEAD_CALLS && p.ok === 0
+  }))
+  const kept = existing.filter(id => !dead.has(id) && !EXCLUDE_RE.test(id))
+  const cap = Math.max(6, Math.min(20, Number(limit) || 16))
+  const roster = [...new Set([...scored.map(row => row.id), ...kept])].slice(0, cap)
+  return roster.length ? roster : null
+}

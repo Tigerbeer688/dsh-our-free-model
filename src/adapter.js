@@ -689,6 +689,10 @@ export class FreeModelAdapter {
       this.deps.warn?.(`our-free-model: chain "${entry.name}" advanced past ${candidate.id} — ${reason}`)
     }
     rejectedTurn(candidates.length)
+    // Failure-triggered roster healing hook (plugin patch). The heal call is a
+    // debounced local recomputation wired in the host wiring; it never blocks
+    // this response and never touches upstream quota.
+    try { this.deps.onComboExhausted?.(entry?.id) } catch {}
     yield { type: 'finish', reason: { kind: 'error', failure: {
       message: `the chain "${entry.name}" exhausted every candidate: ${tried.join('; ')}`,
       code: allLimited ? CODE.quota : CODE.server,
