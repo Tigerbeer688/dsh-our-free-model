@@ -451,12 +451,18 @@ export function resetRotation() {
 export function healComboRoster({ rows = [], perf = {}, availability = {}, existing = [], limit = 16 } = {}) {
   // Non-chat artifacts and retired lane names never answer a coding turn.
   const EXCLUDE_RE = /translate|riva|calibration|seedance|speech|audio|embed|whisper|image/i
+  // Quality-blacklist: models that return HTTP 200 but fail the actual job
+  // (no tool calls / English gibberish / repetition loops). Evidence: tool-call
+  // probe on 2026-12-30 — flint-latest produced no tool_calls in 26s, liquid
+  // lfm-3-1.7b has no tool support at all. Stats only see HTTP success, so this
+  // must be an explicit veto or the healer would rank them back to the head.
+  const QUALITY_BLOCK_RE = /flint-latest|lfm-3-1\.7b/i
   const DEAD_CALLS = 30
   const accountRows = new Set(rows
     .filter(row => row?.accountProvider || String(row?.id ?? '').startsWith('account:'))
     .map(row => row.id))
   const ids = [...new Set([...rows.map(row => row?.id).filter(Boolean), ...existing])]
-    .filter(id => !id.startsWith('combo:') && !EXCLUDE_RE.test(id))
+    .filter(id => !id.startsWith('combo:') && !EXCLUDE_RE.test(id) && !QUALITY_BLOCK_RE.test(id))
   const scored = ids
     .map(id => {
       const p = perf[id] || { calls: 0, ok: 0 }
@@ -478,7 +484,7 @@ export function healComboRoster({ rows = [], perf = {}, availability = {}, exist
     const p = perf[id]
     return p && p.calls >= DEAD_CALLS && p.ok === 0
   }))
-  const kept = existing.filter(id => !dead.has(id) && !EXCLUDE_RE.test(id))
+  const kept = existing.filter(id => !dead.has(id) && !EXCLUDE_RE.test(id) && !QUALITY_BLOCK_RE.test(id))
   // Cross-lane diversity: one upstream with a hundred aliases still fails as one
   // upstream. Cap each provider group so a quota wall cannot take the whole chain.
   const laneOf = id => {

@@ -48,5 +48,14 @@ const r6 = healComboRoster({ rows: [...aliases, ...others], perf, availability: 
 const qoder = r6.filter(id => id.includes('qodercn')).length
 t('caps one lane at 4 members', qoder === 4 && r6.includes('kilo-auto/free') && r6.includes('openrouter/free'))
 
+// quality veto: HTTP-200-but-garbage models never return after healing
+const r7 = healComboRoster({
+  rows: [{ id: '~recursive/flint-latest:free' }, { id: 'liquid/lfm-3-1.7b:free' }, { id: 'account:loomy/qwen3.8-flash', accountProvider: 'loomy' }],
+  perf: { '~recursive/flint-latest:free': { calls: 183, ok: 145 }, 'liquid/lfm-3-1.7b:free': { calls: 8, ok: 2 }, 'account:loomy/qwen3.8-flash': { calls: 10, ok: 6 } },
+  availability: {},
+  existing: ['~recursive/flint-latest:free', 'account:loomy/qwen3.8-flash'],
+})
+t('quality veto blocks flint/lfm', !r7.some(id => /flint-latest|lfm-3-1\.7b/.test(id)) && r7.includes('account:loomy/qwen3.8-flash'))
+
 console.log(fail === 0 ? `ALL PASS (${pass})` : `FAILURES (${fail})`)
 process.exit(fail ? 1 : 0)
