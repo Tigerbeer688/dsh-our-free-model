@@ -1108,7 +1108,15 @@ async function serveCompletion(req, res, complete, endpoint, heartbeatMs, trace,
       // A chain that exhausted with rate limits would otherwise carry a long
       // providerRetryAfterMs (> DSH maxDelayMs 10s), which opts out of host retry.
       if (request?.model === 'combo:auto-free' && result?.error !== undefined && (String(result.error).includes('exhausted every candidate') || String(result.error).includes('has no model available'))) {
-        result = { ...result, failure: { message: String(result.failure?.message ?? result.error), code: 'RATE_LIMIT' } }
+         // combo:auto-free 链耗尽时，等冷却窗口结束（providerRetryAfterMs）
+         // 后重走一次链；拿到一个活成员即成功，全部仍冷却才失败。
+         const limit = Number.isFinite(result.failure?.providerRetryAfterMs) ? result.failure.providerRetryAfterMs : 0
+         const waitMs = Math.max(1000, Math.min(limit > 0 ? limit : 8000, 60000))
+         await new Promise(resolve => setTimeout(resolve, waitMs))
+         result = settleAttempt(await runAttempt(false))
+         if (result?.error !== undefined) {
+           result = { ...result, failure: { message: String(result.failure?.message ?? result.error), code: 'RATE_LIMIT' } }
+         }
       }
       const outcome = result.error !== undefined ? 'failed' : result.truncated === true ? 'truncated' : 'completed'
       trace.setOutcome(outcome)

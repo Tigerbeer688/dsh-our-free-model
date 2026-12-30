@@ -16,6 +16,7 @@ import { fetchKiloListing } from '../kilo.js'
 import { sessionForConversation } from '../upstream.js'
 import { createForwardCompletion, publicModelRows } from './completion.js'
 import { isSubscriptionEntry, subscriptionCatalog } from '../subscription-adapter.js'
+import { hasLaneExitUsable } from '../egress.js'
 
 const FALLBACK_CATALOG = buildCatalog([
   'deepseek-v4.1-flash-free', 'glm-5.3-flash-free', 'mimo-v2.6-flash-free',
@@ -249,6 +250,10 @@ export function createModelRuntime({
       const recorded = Number.isFinite(lane.at) ? lane.at : lane.retryAt
       const retryAt = Math.min(lane.retryAt, recorded + LANE_QUOTA_MAX_MS)
       if (retryAt <= Date.now()) return { ok: true }
+      // 【换出口】不要因为一个出口触发了 quota 断路器就掐死整条车道：如果出口池里
+      // 还有可用的出口（另一个出口 IP = 另一个额度桶），放行，让 egressFetch 在请求
+      // 内轮换到该出口，这才是“换出口”真正生效的机制。只有全池都冷却，才退回等窗口。
+      if (hasLaneExitUsable()) return { ok: true }
       return { ok: false, state: 'quota', retryAt, since: lane.at, message: lane.message ?? '' }
     }
     if (lane.state === 'locked') {

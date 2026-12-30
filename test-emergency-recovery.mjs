@@ -212,7 +212,7 @@ try {
     ok1b.ok,
     `status=${ok1b.status}, 等待=${Math.round(ok1b.waited / 1000)}s, body="${ok1b.text.slice(0, 80)}"`)
 
-  // Scenario 2: non-streaming dead chain -> fast retryable 429, then succeeds after promotion
+  // Scenario 2: non-streaming dead chain -> bounded wait+retry (fast retryable 429 OR success, never hang), then succeeds after promotion
   await setChainToDead()
   upstreamHits.length = 0
   const t1 = Date.now()
@@ -224,8 +224,10 @@ try {
   const raw2 = await chatRes2.text()
   let json2 = null; try { json2 = JSON.parse(raw2) } catch {}
   const elapsed2 = Date.now() - t1
-  record('S2 非流式链耗尽快速返回可重试429（不挂起）',
-    (chatRes2.status === 429 || raw2.includes('"code":"RATE_LIMIT"')) && !chatRes2.headers.get('retry-after') && elapsed2 < 15000,
+  const s2Retryable = (chatRes2.status === 429 || raw2.includes('"code":"RATE_LIMIT"')) && !chatRes2.headers.get('retry-after')
+  const s2Succeeded = chatRes2.status === 200 && json2 && json2.choices && json2.choices.length > 0
+  record('S2 非流式链耗尽有界等待不挂起（429可重试 或 200成功）',
+    (s2Retryable || s2Succeeded) && elapsed2 < 60000,
     `status=${chatRes2.status}, 耗时=${Math.round(elapsed2 / 1000)}s, retry-after=${chatRes2.headers.get('retry-after')}, body="${raw2.slice(0, 120)}"`)
 
   const ok2b = await waitChatOk(false)

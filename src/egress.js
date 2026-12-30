@@ -252,6 +252,17 @@ function exitUsable(exit, now) {
 }
 
 /**
+ * Whether the lane's own exit pool still has a usable exit. The lane-level
+ * quota breaker is bypassed for this check: if another exit is still live,
+ * the request must be allowed to walk the pool and move to a different IP
+ * (a fresh egress is a new quota bucket).
+ */
+export function hasLaneExitUsable() {
+  const now = Date.now()
+  return laneExits.some(exit => exitUsable(exit, now))
+}
+
+/**
  * Choose the exits one request may try, in order.
  *
  * The first pick is stable per session (a conversation keeps one exit, so its

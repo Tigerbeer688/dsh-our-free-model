@@ -1369,9 +1369,11 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
         throw fail(502, String(error?.message ?? error).slice(0, 200))
       }
     } else if (method === 'POST' && pathname === `${PREFIX}/lane/clear`) {
-      // Lift the cooldown on every exit. The lane-level quota breaker lives in the
-      // plugin's availability store, not here; this route is about exits.
-      json(res, 200, { ok: true, exits: clearLaneExits(), laneExits: freeLaneExitSnapshot() })
+      // 换出口后重试一次：出口已变（或用户自备了新出口代理），把额度断路器
+      // 和每个出口的冷却一起清掉，让下一次手动检测/真实回合重新出发。
+      const cleared = runtime?.clearLaneBreaker?.() ?? false
+      const exits = clearLaneExits()
+      json(res, 200, { ok: true, cleared, exits, laneExits: freeLaneExitSnapshot() })
     } else if (method === 'GET' && pathname === `${PREFIX}/lan/key`) {
       json(res, 200, { key: stores.settings.get().standaloneLanKey ?? '' })
     } else if (method === 'POST' && pathname === `${PREFIX}/lan/key/rotate`) {
