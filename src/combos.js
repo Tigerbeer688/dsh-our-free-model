@@ -479,7 +479,25 @@ export function healComboRoster({ rows = [], perf = {}, availability = {}, exist
     return p && p.calls >= DEAD_CALLS && p.ok === 0
   }))
   const kept = existing.filter(id => !dead.has(id) && !EXCLUDE_RE.test(id))
+  // Cross-lane diversity: one upstream with a hundred aliases still fails as one
+  // upstream. Cap each provider group so a quota wall cannot take the whole chain.
+  const laneOf = id => {
+    const raw = String(id).startsWith('account:') ? id.slice('account:'.length) : id
+    const slash = raw.indexOf('/')
+    return slash > 0 ? raw.slice(0, slash) : raw
+  }
+  const LANE_CAP = 4
+  const laneCount = {}
+  const spread = []
+  for (const row of [...scored.map(r => r.id), ...kept]) {
+    const lane = laneOf(row)
+    laneCount[lane] = laneCount[lane] || 0
+    if (laneCount[lane] >= LANE_CAP) continue
+    if (spread.includes(row)) continue
+    laneCount[lane] += 1
+    spread.push(row)
+  }
   const cap = Math.max(6, Math.min(20, Number(limit) || 16))
-  const roster = [...new Set([...scored.map(row => row.id), ...kept])].slice(0, cap)
+  const roster = spread.slice(0, cap)
   return roster.length ? roster : null
 }
