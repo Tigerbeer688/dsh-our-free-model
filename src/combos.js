@@ -35,6 +35,7 @@
 
 import { createHash } from 'node:crypto'
 import { pausedEntry, pausedRouteIds } from './eac-compat.js'
+import { qualityGateEnabled, isQualityBlocked } from './model-quality.js'
 
 export const COMBO_CHANNEL = 'combo'
 export const COMBO_PREFIX = 'combo:'
@@ -244,6 +245,7 @@ export function autoComboDraft(snapshot, existing = [], now = Date.now()) {
   const groups = new Map()
   for (const row of snapshot.catalog ?? []) {
     if (!eligible.has(row.id) || pausedEntry(row) || row.needsReauth || isComboEntry(row) || row.id.length > 300) continue
+    if (qualityGateEnabled() && isQualityBlocked(row.id)) continue
     if (row.id.includes('\n') || row.id.includes('\r')) continue
     const health = options.health?.[row.id]
     if (health?.blockedUntil > now || quotaReadings(options.quota?.[row.id], now).some(w => w.remainingPercent === 0)) continue
@@ -326,7 +328,14 @@ export function comboChain(entry, catalog, options = {}) {
   const members = ids.flatMap(id => {
     const row = byId.get(id)
     return row ? isComboEntry(row) ? comboChain(row, catalog, { ...options, paused, path }) : [row] : []
-  }).filter(row => { if (dedup.has(row.id)) return false; dedup.add(row.id); return true })
+  }).filter(row => {
+    if (dedup.has(row.id)) return false
+    dedup.add(row.id)
+    // Independent OFM patch: a quality-blocked model never enters the routed
+    // chain, whatever the stored roster says (the keeper may still have it
+    // from an older settings file).
+    return !(qualityGateEnabled() && isQualityBlocked(row.id))
+  })
   // A one-member chain has nothing to reorder. Returning it even when its
   // quota is exhausted lets the upstream report the real reason instead of a
   // generic "no model" derived from an empty chain.

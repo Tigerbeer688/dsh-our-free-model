@@ -15,9 +15,10 @@
  */
 
 import { discardResponseBody } from './response-body.js'
-import { applyFingerprint, endpointFor, sessionForConversation, wireFor } from './upstream.js'
+import { applyFingerprint, endpointFor, sessionForConversation, wireFor, UPSTREAM_BASE, gatewayHeaders, truncateSession } from './upstream.js'
 import { CODE, postStreamed } from './http.js'
 import { egressFetch } from './egress.js'
+import { qualityGateEnabled, qualityReject } from './model-quality.js'
 
 /** Public-echo sources, tried in order; any one answering is enough. */
 const ECHO_SOURCES = [
@@ -36,6 +37,61 @@ export const STATE = {
 }
 
 const PING_PROMPT = 'ping'
+
+// Quality gate (independent OFM patch).  The original probe only asks "ping"
+// and accepts any delta as available; a reasoning lane answers 200 with an
+// empty `content`, which is useless for real work.  When enabled, probe also
+// sends one short Chinese question and records whether the reply is non-empty
+// and contains CJK.  A failed quality verdict is reported through `detail` and
+// demoted (state stays available=false for the chain).
+const QUALITY_PROMPT = '用中文回答：A股放量涨停次日通常有哪三种走势？各一句话。不要编造个股。'
+const QUALITY_MAX_TOKENS = 1024
+const QUALITY_TIMEOUT_MS = 30000
+
+async function probeQuality(modelId, wire, session, attributionUserAgent, signal) {
+  const body = wire === 'responses'
+    ? {
+        model: modelId,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: QUALITY_PROMPT }] }],
+        stream: false, store: false, max_output_tokens: QUALITY_MAX_TOKENS,
+      }
+    : wire === 'messages'
+      ? { model: modelId, messages: [{ role: 'user', content: QUALITY_PROMPT }], stream: false, max_tokens: QUALITY_MAX_TOKENS }
+      : { model: modelId, messages: [{ role: 'user', content: QUALITY_PROMPT }], stream: false, max_tokens: QUALITY_MAX_TOKENS }
+  applyFingerprint(body, wire === 'responses' ? true : wire === 'messages' ? 'claude' : false)
+  const path = endpointFor(modelId)
+  const canonical = truncateSession(session)
+  const headers = gatewayHeaders({ session: canonical, project: canonical, stream: false, anthropic: path.includes('/messages') })
+  headers['content-type'] = 'application/json'
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), QUALITY_TIMEOUT_MS)
+  timer.unref?.()
+  const onAbort = () => controller.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    const response = await egressFetch(`${UPSTREAM_BASE}${path}`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify(body),
+    })
+    if (!response.ok) return { ok: false, detail: `HTTP ${response.status}` }
+    const payload = await response.json()
+    const text = payload?.choices?.[0]?.message?.content
+      ?? payload?.output_text
+      ?? payload?.output?.flatMap?.(item => item?.content ?? []).map?.(part => part?.text ?? '').join('')
+      ?? ''
+    const reject = qualityReject(text)
+    return reject
+      ? { ok: false, detail: reject === 'EMPTY' ? 'quality: empty content' : 'quality: no Chinese' }
+      : { ok: true }
+  } catch (error) {
+    return { ok: false, detail: error?.name === 'AbortError' ? 'quality: timeout' : `quality: ${String(error?.message ?? error).slice(0, 80)}` }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
 
 /**
  * Ask the gateway for one model, once.
@@ -91,6 +147,16 @@ export async function probeModel(model, { attributionUserAgent, signal, timeoutM
     })
     if (streamError !== undefined) {
       return { state: STATE.unknown, detail: streamError.slice(0, 200), latencyMs: Date.now() - started }
+    }
+    // Independent OFM patch: after the cheap ping succeeds, ask one short
+    // Chinese question.  A lane that answers 200 with empty/non-Chinese text is
+    // not usable for real work, so it is reported as unavailable (not as a
+    // routing refusal) with the reason kept in `detail`.
+    if (qualityGateEnabled()) {
+      const q = await probeQuality(model.id, wire, session, attributionUserAgent, signal)
+      if (!q.ok) {
+        return { state: STATE.unknown, detail: q.detail, latencyMs: Date.now() - started, ttftMs: firstDelta === undefined ? undefined : firstDelta - started }
+      }
     }
     return { state: STATE.available, latencyMs: Date.now() - started, ttftMs: firstDelta === undefined ? undefined : firstDelta - started }
   } catch (error) {

@@ -25,3 +25,41 @@ Base: `bc467f2` (upstream `main`). Re-apply these two files after `git pull`.
 - S1 streaming dead-chain in-place recovery: 200 in 3 s, `ANSWER_FROM_nemotron-3.5-lightning-free`, chain replaced with 3 live models.
 - S2 non-streaming dead-chain in-place recovery: 200 in 18 s, `ANSWER_FROM_nemotron-3.5-lightning-free`.
 - S3 all models unavailable: 429 in 32 s with no `retry-after` header and `"code":"RATE_LIMIT"`.
+
+## `src/model-quality.js` + `src/probe.js` + `src/combos.js` + `packages/standalone/service.mjs` (quality gate, 2026-12-31)
+
+Independent patch for the Chinese trading-analysis use case. It is OFF by
+setting `OFM_QUALITY_GATE=0` (default enabled).
+
+Motivation (measured 2026-12-31):
+- `combo:auto-free` smart ordering only ranked on live/penalty/context; it did
+  not know that 1.7B / mini / 45-52s-empty models are unusable for real work.
+- The availability probe sent `ping`; a reasoning model answers HTTP 200 with an
+  empty `content` under a tiny `max_tokens`, and the old probe called it live.
+- `settings.hiddenModelIds` (picker visibility) was not consulted by the combo
+  keeper or the routed chain, so hidden models were re-promoted as standbys.
+
+Changes:
+- New `src/model-quality.js`: `QUALITY_BLOCK_RE`
+  (`lfm-3-1.7b|solar-mini|flint-v1.1|flint-latest|liquid/|stealth/`),
+  `isQualityBlocked`, `hasChinese`, `qualityReject(content)`,
+  `QUALITY_HOLD_MS`, `qualityGateEnabled()`.
+- `src/probe.js`: after a successful `ping`, sends one short Chinese question
+  (`QUALITY_PROMPT`, `max_tokens = 1024`, 30 s timeout) on the same wire
+  (chat/messages/responses). Empty or non-Chinese content makes the verdict
+  `unknown` with `detail` `quality: empty content` / `quality: no Chinese`
+  instead of `available`.
+- `src/combos.js`: `autoComboDraft` and `comboChain` drop quality-blocked model
+  ids so a stored roster cannot route/auto-rebuild them.
+- `packages/standalone/service.mjs`: combo keeper skips quality-blocked and
+  `hiddenModelIds` members in its standby tail, filters them out of
+  `writeAutoComboModels` (`live` and `previousRoster`), and its probe prompt is
+  Chinese (max_tokens 1024) while keeping the non-empty check unchanged.
+
+Verification (2026-12-31):
+- `node test-quality-gate.mjs`: **15/15 passed**
+  (block re, Chinese detect/reject, `comboChain` drops blocked member, keeps big models).
+- `node test-probe-quality.mjs`: **3/3 passed**
+  (fake upstream: empty → rejected, ASCII → rejected, Chinese → accepted).
+- `node test-emergency-recovery.mjs`: **5/5 passed** (fake-upstream recovery unaffected).
+- `node scripts/combo-advance-test.mjs` exit 0; `node scripts/smart-health-routing-test.mjs` 12 pass / 0 fail.

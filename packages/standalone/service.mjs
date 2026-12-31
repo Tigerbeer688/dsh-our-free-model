@@ -9,6 +9,7 @@ import { ROUTE_MAIN, ROUTE_REGION } from '../../src/adapter.js'
 import { modelAvailability } from '../../src/model-test.js'
 import { STATE } from '../../src/probe.js'
 import { buildModelVisibility, isModelHidden, recordGatewayUsage } from '../../src/store.js'
+import { qualityGateEnabled, isQualityBlocked } from '../../src/model-quality.js'
 import { openAiMediaRows, publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
 import { createEacMultimodal } from '../../src/multimodal.js'
 import { createAudioHttp } from '../../src/audio-http.js'
@@ -980,6 +981,8 @@ export async function startStandalone({
       const standbys = runtime.state().catalog
         .map(row => row.id)
         .filter(id => !id.startsWith('combo:') && !id.startsWith('loomy/seedance')
+          && !(qualityGateEnabled() && isQualityBlocked(id))
+          && !isModelHidden({ id }, settings.get(), runtime.state().visibility)
           && ((id.startsWith('loomy/'))
             || id.startsWith('eac-managed/') || id.startsWith('ofm-')
             || id.startsWith('qwen/') || id.startsWith('z-ai/')
@@ -995,9 +998,15 @@ export async function startStandalone({
       // Only ever grow: keep the previous roster so a single 429/quota round
       // cannot empty the chain, then append newly live models and standby tail.
       const previousRoster = (settings.get().combos ?? []).find(row => row?.id === 'combo:auto-free')?.models ?? []
+      // Independent OFM patch: a quality-blocked model is removed from the
+      // stored roster as well as from the standby tail, so a 200-but-empty or
+      // tiny model cannot be re-promoted by a later keeper sweep.
+      const clean = id => !(qualityGateEnabled() && isQualityBlocked(id))
+        && !isModelHidden({ id }, settings.get(), runtime.state().visibility)
+      const liveClean = live.filter(clean)
       // Confirmed-live models go first: appending them behind a long dead tail
       // kept the chain from reaching them within any bounded attempt budget.
-      const roster = [...live, ...previousRoster.filter(m => !seen.has(m)), ...standbys]
+      const roster = [...liveClean, ...previousRoster.filter(m => !seen.has(m) && clean(m)), ...standbys]
       const saved = settings.get().combos ?? []
       settings.update({
         combos: saved.map(row => row?.id === 'combo:auto-free'
@@ -1103,13 +1112,18 @@ export async function startStandalone({
                 method: 'POST',
                 headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
                 // Reasoning lanes spend tokens before emitting visible content; 16 truncates them to empty.
-                body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK' }], max_tokens: 256 }),
+                // Independent OFM patch: keep a Chinese question here so a
+                // 200-but-garbage / non-Chinese model is not counted as live
+                // for the trading workflow; max_tokens raised for reasoning.
+                body: JSON.stringify({ model, messages: [{ role: 'user', content: '用中文回答：A股放量涨停次日通常有哪三种走势？各一句话。' }], max_tokens: 1024 }),
                 signal: controller.signal,
               })
               status = response.ok ? 'OK' : String(response.status)
               if (response.ok) {
                 const payload = await response.json()
                 const content = payload?.choices?.[0]?.message?.content
+                // Independent OFM patch: an empty reply is not a live lane
+                // (reasoning-only responses are common under a small budget).
                 if (typeof content === 'string' && content.trim().length > 0) {
                   ok.push(model)
                   classLive = 1
