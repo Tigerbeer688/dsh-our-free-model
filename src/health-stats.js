@@ -125,3 +125,56 @@ export function routingHealth(stats, catalog, accounts, now = Date.now()) {
   }
   return result
 }
+
+/**
+ * Real-traffic health from the bounded usage sample ring (`stats.samples`).
+ *
+ * Account-channel health above only covers account/subscription entries; the
+ * plain free-lane models (kilo-auto/free, nvidia/*, eac-managed/* ...) were
+ * never ranked by their own recent results. A model that just succeeded in a
+ * real request is live evidence and should move forward; one that just failed
+ * or is slow should be demoted automatically instead of waiting for the next
+ * periodic keeper sweep or a manual settings edit.
+ *
+ * Same recency window and failure/slow thresholds as routingHealth, so both
+ * sources share one definition of "recently unhealthy".
+ *
+ * @param {object} stats - the usage store (`stats.get()` shape) with `samples`.
+ * @param {Array<object>} catalog - catalog rows; only known ids are considered.
+ * @param {number} [now]
+ * @returns {{ live: Set<string>, health: Record<string, {blockedUntil: number, penalty: number}> }}
+ */
+export function recentUsageHealth(stats, catalog, now = Date.now()) {
+  const ids = new Set((catalog ?? []).map(row => row?.id).filter(id => typeof id === 'string' && id !== ''))
+  const samples = Array.isArray(stats?.samples) ? stats.samples : []
+  const byModel = new Map()
+  for (const sample of samples) {
+    if (!sample || typeof sample.model !== 'string' || !ids.has(sample.model)) continue
+    const at = Number(sample.at)
+    if (!Number.isFinite(at) || at > now + 60_000 || now - at > 15 * 60_000) continue
+    let row = byModel.get(sample.model)
+    if (row === undefined) {
+      row = { calls: 0, failures: 0, first: [], latestAt: -Infinity, latestOk: false }
+      byModel.set(sample.model, row)
+    }
+    row.calls += 1
+    if (sample.ok === true) {
+      if (Number.isFinite(sample.ttftMs) && sample.ttftMs >= 0) row.first.push(sample.ttftMs)
+    } else {
+      row.failures += 1
+    }
+    if (at >= row.latestAt) { row.latestAt = at; row.latestOk = sample.ok === true }
+  }
+  const live = new Set()
+  const health = Object.create(null)
+  for (const [id, row] of byModel) {
+    const calls = row.calls
+    const observations = row.first.length
+    const slow = observations >= 5 && row.first.filter(ms => ms >= 3000).length > observations / 2
+    const penalty = (calls >= 5 && row.failures / calls >= .2 ? 2 : 0) + Number(slow)
+    if (penalty > 0) health[id] = { blockedUntil: 0, penalty }
+    const failureRatio = calls > 0 ? row.failures / calls : 1
+    if (row.latestOk && failureRatio < .2) live.add(id)
+  }
+  return { live, health }
+}

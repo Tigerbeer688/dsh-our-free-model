@@ -576,6 +576,13 @@ export class FreeModelAdapter {
       } } }
       return
     }
+    // Skip candidates that are in a known cooldown before spending the bounded
+    // attempt budget on them. When every candidate is cooling, keep the original
+    // list so the upstream still reports its real rate-limit verdict.
+    const now = Date.now()
+    const healthMap = snapshot.routing?.health ?? {}
+    const ready = candidates.filter(candidate => !(Number(healthMap[candidate.id]?.blockedUntil ?? 0) > now))
+    const attemptPool = ready.length > 0 ? ready : candidates
     const tried = []
     let allLimited = true
     let earliestRetryAt = Infinity
@@ -585,17 +592,17 @@ export class FreeModelAdapter {
     // llm-retry sees a retryable RATE_LIMIT instead of a stalled request.
     const MAX_CHAIN_ATTEMPTS = 8
     const CHAIN_BUDGET_MS = 8_000
-    const attemptLimit = Math.min(candidates.length, MAX_CHAIN_ATTEMPTS)
+    const attemptLimit = Math.min(attemptPool.length, MAX_CHAIN_ATTEMPTS)
     // Spread the capped attempts across the whole roster instead of a
     // contiguous head: a quota wall kills adjacent rows of one lane, while a
     // strided sample reaches independent channels within the attempt budget.
     const cursors = this.chainExhaustCursors ??= new Map()
-    const offset = candidates.length > attemptLimit ? (cursors.get(entry.id) ?? 0) % candidates.length : 0
-    if (candidates.length > attemptLimit) cursors.set(entry.id, (offset + 1) % candidates.length)
-    const step = candidates.length / attemptLimit
-    const sampled = candidates.length > attemptLimit
-      ? Array.from({ length: attemptLimit }, (_, i) => candidates[Math.floor((offset + i * step) % candidates.length)])
-      : candidates
+    const offset = attemptPool.length > attemptLimit ? (cursors.get(entry.id) ?? 0) % attemptPool.length : 0
+    if (attemptPool.length > attemptLimit) cursors.set(entry.id, (offset + 1) % attemptPool.length)
+    const step = attemptPool.length / attemptLimit
+    const sampled = attemptPool.length > attemptLimit
+      ? Array.from({ length: attemptLimit }, (_, i) => attemptPool[Math.floor((offset + i * step) % attemptPool.length)])
+      : attemptPool
     // Models of one class share an upstream quota, so the sample is regrouped by
     // class and interleaved: the capped attempts reach independent classes
     // instead of several rows of one quota-limited class.

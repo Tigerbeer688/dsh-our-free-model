@@ -245,7 +245,7 @@ import path from "node:path";
 import { FreeModelAdapter, ROUTE_MAIN as ROUTE_MAIN2, ROUTE_REGION as ROUTE_REGION2, accountChannelCatalog } from "./adapter.js";
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from "./catalog.js";
 import { discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
-import { routingHealth } from "./health-stats.js";
+import { routingHealth, recentUsageHealth } from "./health-stats.js";
 import { autoComboDraft, buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from "./combos.js";
 import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden as isModelHidden2 } from "./store.js";
 import { STATE, detectEgress, probeCatalog } from "./probe.js";
@@ -256,6 +256,7 @@ import { fetchSealedListing } from "./eac.js";
 import { fetchKiloListing } from "./kilo.js";
 import { sessionForConversation } from "./upstream.js";
 import { isSubscriptionEntry, subscriptionCatalog } from "./subscription-adapter.js";
+import { hasLaneExitUsable } from "./egress.js";
 var FALLBACK_CATALOG = buildCatalog([
   "deepseek-v4.1-flash-free",
   "glm-5.3-flash-free",
@@ -320,7 +321,8 @@ function createModelRuntime({
   readCatalogAccess,
   subscriptionRuntime,
   accountChannelRuntime,
-  extensionRuntime = null
+  extensionRuntime = null,
+  routingLive = () => /* @__PURE__ */ new Set()
 }) {
   let catalog = materializeCatalog(catalogStore.get().entries ?? []);
   let sealedCatalog = sealedCredential() === null ? [] : buildEacCatalog(
@@ -381,6 +383,9 @@ function createModelRuntime({
     const settingsSnapshot = settings.get();
     const memberCatalog = catalog, usage = stats.get();
     let health;
+    const recent = recentUsageHealth(usage, memberCatalog);
+    const baseLive = routingLive();
+    const live = recent.live.size > 0 ? /* @__PURE__ */ new Set([...baseLive instanceof Set ? baseLive : [], ...recent.live]) : baseLive;
     const visibility = buildModelVisibility(settingsSnapshot, familyKeysById);
     return {
       catalog,
@@ -391,10 +396,19 @@ function createModelRuntime({
       lane: laneRow(),
       routing: {
         paused,
+        live,
         quota: subscriptionRuntime?.routingQuota?.() ?? {},
         // Resolve once, only if a strategy or an explicit preview needs it.
         get health() {
-          return health ??= routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts);
+          if (health === void 0) {
+            const base = routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts);
+            for (const [id, row] of Object.entries(recent.health)) {
+              const previous = base[id];
+              base[id] = previous ? { blockedUntil: previous.blockedUntil, penalty: Math.max(previous.penalty ?? 0, row.penalty) } : row;
+            }
+            health = base;
+          }
+          return health;
         },
         usage: Object.fromEntries(catalog.map((row) => [row.id, usage.models?.[row.id]?.calls ?? 0]))
       }
@@ -419,6 +433,7 @@ function createModelRuntime({
       const recorded = Number.isFinite(lane.at) ? lane.at : lane.retryAt;
       const retryAt = Math.min(lane.retryAt, recorded + LANE_QUOTA_MAX_MS);
       if (retryAt <= Date.now()) return { ok: true };
+      if (hasLaneExitUsable()) return { ok: true };
       return { ok: false, state: "quota", retryAt, since: lane.at, message: lane.message ?? "" };
     }
     if (lane.state === "locked") {

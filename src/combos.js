@@ -41,6 +41,34 @@ export const COMBO_CHANNEL = 'combo'
 export const COMBO_PREFIX = 'combo:'
 export const COMBO_STRATEGIES = ['fallback', 'round-robin', 'smart', 'usage', 'pace', 'weight']
 
+/** Upper bound for auto-free stored roster (deduped, lane-interleaved). */
+export const AUTO_FREE_ROSTER_MAX = 32
+
+/**
+ * A member row that vanished from the current catalog snapshot may still be
+ * present on the next rebuild (e.g. provider listing refresh in flight). Keep
+ * the last known row briefly so a transient partial catalog cannot shrink the
+ * chain to one candidate. This cache is only consulted by combo resolution and
+ * never added to the public model listing.
+ */
+const LAST_KNOWN_MEMBER_TTL_MS = 30_000
+const lastKnownMembers = new Map()
+
+function rememberKnownMember(entry) {
+  if (!entry || typeof entry.id !== 'string' || isComboEntry(entry) || entry.kind === 'embedding') return
+  lastKnownMembers.set(entry.id, { row: entry, at: Date.now() })
+}
+
+function knownMemberFallback(id) {
+  const hit = lastKnownMembers.get(id)
+  if (!hit) return undefined
+  if (Date.now() - hit.at > LAST_KNOWN_MEMBER_TTL_MS) {
+    lastKnownMembers.delete(id)
+    return undefined
+  }
+  return hit.row
+}
+
 /** Rotation cursors, keyed by combo id. In-memory on purpose (see the header). */
 const rotation = new Map()
 const smartStarts = new Map()
@@ -137,7 +165,10 @@ export function comboSettingsView(raw, paused) {
  */
 export function buildComboCatalog(combos, catalog, paused = pausedRouteIds(combos, catalog)) {
   const byId = new Map()
-  for (const entry of catalog) if (!isComboEntry(entry) && entry.kind !== 'embedding') byId.set(entry.id, entry)
+  for (const entry of catalog) if (!isComboEntry(entry) && entry.kind !== 'embedding') {
+    byId.set(entry.id, entry)
+    rememberKnownMember(entry)
+  }
   const definitions = new Map(combos.map(combo => [combo.id, combo]))
   const visits = new Map()
   const invalid = new Set()
@@ -162,7 +193,11 @@ export function buildComboCatalog(combos, catalog, paused = pausedRouteIds(combo
     const members = combo.models.map(id => {
       if (byId.has(id)) return byId.get(id)
       const nested = definitions.get(id)
-      if (!nested) return null
+      if (!nested) {
+        if (paused.has(id)) return null
+        const cached = knownMemberFallback(id)
+        return cached && !pausedEntry(cached) ? cached : null
+      }
       if (branch.has(id)) { cycle = true; return null }
       const child = resolve(nested, branch)
       if (child === null && nested.enabled !== false && nested.models.some(model => branch.has(model))) cycle = true
@@ -326,8 +361,10 @@ export function comboChain(entry, catalog, options = {}) {
   path.add(entry?.id)
   const dedup = new Set()
   const members = ids.flatMap(id => {
-    const row = byId.get(id)
-    return row ? isComboEntry(row) ? comboChain(row, catalog, { ...options, paused, path }) : [row] : []
+    const row = byId.get(id) ?? (paused.has(id) ? undefined : knownMemberFallback(id))
+    if (!row) return []
+    if (paused.has(row.id) || pausedEntry(row)) return []
+    return isComboEntry(row) ? comboChain(row, catalog, { ...options, paused, path }) : [row]
   }).filter(row => {
     if (dedup.has(row.id)) return false
     dedup.add(row.id)
@@ -429,6 +466,51 @@ export function comboChain(entry, catalog, options = {}) {
     rotation.set(entry.id, used >= limit ? { index: (index + 1) % members.length, used: 0 } : { index, used })
   }
   return ordered
+}
+
+/** Group key: strip the account: bridge prefix and take the lane before '/'. */
+export function comboLaneKey(id) {
+  const raw = String(id ?? '')
+  const value = raw.startsWith('account:') ? raw.slice('account:'.length) : raw
+  const slash = value.indexOf('/')
+  return slash > 0 ? value.slice(0, slash) : value
+}
+
+/** Round-robin one item per lane, preserving first-seen lane order. */
+export function interleaveByLane(ids, laneOf = comboLaneKey) {
+  const lanes = new Map()
+  for (const id of ids) {
+    const key = laneOf(id)
+    if (!lanes.has(key)) lanes.set(key, [])
+    lanes.get(key).push(id)
+  }
+  const out = []
+  let added = true
+  while (added) {
+    added = false
+    for (const queue of lanes.values()) {
+      const id = queue.shift()
+      if (id !== undefined) { out.push(id); added = true }
+    }
+  }
+  return out
+}
+
+/**
+ * Bounded, deduplicated auto-free roster: verified-live tier first, then the
+ * standby tail, each interleaved across lanes and capped. The live tier is
+ * interleaved separately so both `live` priority and cross-lane spread hold.
+ */
+export function buildAutoFreeRoster({
+  live = [], previous = [], standbys = [], clean = () => true,
+  limit = AUTO_FREE_ROSTER_MAX, laneOf = comboLaneKey,
+} = {}) {
+  const liveClean = [...new Set(live.map(String).filter(clean))]
+  const liveSet = new Set(liveClean)
+  const tailClean = [...new Set([...previous, ...standbys].map(String).filter(clean))]
+    .filter(id => !liveSet.has(id))
+  return [...interleaveByLane(liveClean, laneOf), ...interleaveByLane(tailClean, laneOf)]
+    .slice(0, Math.max(1, limit))
 }
 
 /** Drop rotation cursors for combos that no longer exist, so the map cannot grow forever. */

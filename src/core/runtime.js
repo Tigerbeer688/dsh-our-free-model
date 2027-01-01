@@ -4,7 +4,7 @@ import path from 'node:path'
 import { FreeModelAdapter, ROUTE_MAIN, ROUTE_REGION, accountChannelCatalog } from '../adapter.js'
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from '../catalog.js'
 import { discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from '../aggregate.js'
-import { routingHealth } from '../health-stats.js'
+import { routingHealth, recentUsageHealth } from '../health-stats.js'
 import { autoComboDraft, buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from '../combos.js'
 import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden } from '../store.js'
 import { STATE, detectEgress, probeCatalog } from '../probe.js'
@@ -192,6 +192,11 @@ export function createModelRuntime({
     const settingsSnapshot = settings.get()
     const memberCatalog = catalog, usage = stats.get()
     let health
+    const recent = recentUsageHealth(usage, memberCatalog)
+    const baseLive = routingLive()
+    const live = recent.live.size > 0
+      ? new Set([...(baseLive instanceof Set ? baseLive : []), ...recent.live])
+      : baseLive
     const visibility = buildModelVisibility(settingsSnapshot, familyKeysById)
     return {
       catalog,
@@ -202,11 +207,21 @@ export function createModelRuntime({
       lane: laneRow(),
       routing: {
         paused,
-        live: routingLive(),
+        live,
         quota: subscriptionRuntime?.routingQuota?.() ?? {},
         // Resolve once, only if a strategy or an explicit preview needs it.
         get health() {
-          return health ??= routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts)
+          if (health === undefined) {
+            const base = routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts)
+            for (const [id, row] of Object.entries(recent.health)) {
+              const previous = base[id]
+              base[id] = previous
+                ? { blockedUntil: previous.blockedUntil, penalty: Math.max(previous.penalty ?? 0, row.penalty) }
+                : row
+            }
+            health = base
+          }
+          return health
         },
         usage: Object.fromEntries(catalog.map(row => [row.id, usage.models?.[row.id]?.calls ?? 0])),
       },

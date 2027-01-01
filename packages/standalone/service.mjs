@@ -10,6 +10,7 @@ import { modelAvailability } from '../../src/model-test.js'
 import { STATE } from '../../src/probe.js'
 import { buildModelVisibility, isModelHidden, recordGatewayUsage } from '../../src/store.js'
 import { qualityGateEnabled, isQualityBlocked } from '../../src/model-quality.js'
+import { buildAutoFreeRoster, comboLaneKey } from '../../src/combos.js'
 import { openAiMediaRows, publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
 import { createEacMultimodal } from '../../src/multimodal.js'
 import { createAudioHttp } from '../../src/audio-http.js'
@@ -936,12 +937,7 @@ export async function startStandalone({
     // sweep replaces it with fresh evidence within 30s.
     const accountPrefixes = new Set(['loomy', 'minimax', 'minimaxintl', 'qodercn', 'qoder', 'trae', 'lobsterai', 'cline', 'raccoon', 'zcode', 'gemini'])
     const comboMemberId = id => accountPrefixes.has(String(id).split('/')[0]) ? `account:${id}` : id
-    const comboGroupKey = (id) => {
-      const raw = String(id ?? '')
-      const s = raw.startsWith('account:') ? raw.slice('account:'.length) : raw
-      const slash = s.indexOf('/')
-      return slash > 0 ? s.slice(0, slash) : s
-    }
+    const comboGroupKey = comboLaneKey
     // Group-level cooldown prevents re-probing a whole provider class that just
     // rate-limited/failed, which was wasting the sweep budget on same-class models.
     const comboGroupCooldownUntil = new Map()
@@ -1003,10 +999,14 @@ export async function startStandalone({
       // tiny model cannot be re-promoted by a later keeper sweep.
       const clean = id => !(qualityGateEnabled() && isQualityBlocked(id))
         && !isModelHidden({ id }, settings.get(), runtime.state().visibility)
-      const liveClean = live.filter(clean)
-      // Confirmed-live models go first: appending them behind a long dead tail
-      // kept the chain from reaching them within any bounded attempt budget.
-      const roster = [...liveClean, ...previousRoster.filter(m => !seen.has(m) && clean(m)), ...standbys]
+      // Dedupe, normalize the stored ids the same way as live models, keep the
+      // confirmed-live tier first, interleave lanes and cap the tail (measured
+      // 11,639 entries for 54 unique ids before this bound).
+      const normalize = id => comboMemberId(id)
+      const liveClean = live.map(normalize).filter(clean)
+      const previousClean = previousRoster.map(normalize).filter(clean)
+      const standbyClean = standbys.map(normalize).filter(clean)
+      const roster = buildAutoFreeRoster({ live: liveClean, previous: previousClean, standbys: standbyClean })
       const saved = settings.get().combos ?? []
       settings.update({
         combos: saved.map(row => row?.id === 'combo:auto-free'
